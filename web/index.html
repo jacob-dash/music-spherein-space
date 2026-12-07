@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0d0d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Music</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <a class="brand" href="#/home"><img src="/icon.svg" alt="">Music</a>
+    <nav class="nav" id="nav">
+      <a href="#/home" data-nav="home"></a>
+      <a href="#/search" data-nav="search"></a>
+      <a href="#/library" data-nav="library"></a>
+      <a href="#/liked" data-nav="liked"></a>
+      <a href="#/downloads" data-nav="downloads"></a>
+    </nav>
+    <div class="lists">
+      <div class="lists-head">Playlists <button class="icon-btn" id="new-playlist" type="button" title="New playlist" aria-label="New playlist"></button></div>
+      <div class="playlist-links" id="playlist-links"></div>
+    </div>
+  </aside>
+  <main class="main" id="main"><div class="view" id="view"></div></main>
+  <aside class="queue" id="queue" hidden>
+    <div class="queue-head"><h2>Queue</h2><button class="icon-btn" id="queue-close" type="button" aria-label="Close queue"></button></div>
+    <div class="queue-list" id="queue-list"></div>
+  </aside>
+</div>
+
+<footer class="player" id="player">
+  <div class="np" id="np"></div>
+  <div class="controls">
+    <div class="ctl-row">
+      <button class="icon-btn side-ctl" id="shuffle" type="button" title="Shuffle" aria-label="Shuffle"></button>
+      <button class="icon-btn side-ctl" id="prev" type="button" title="Previous" aria-label="Previous"></button>
+      <button class="pp" id="pp" type="button" title="Play" aria-label="Play"></button>
+      <button class="icon-btn side-ctl" id="next" type="button" title="Next" aria-label="Next"></button>
+      <button class="icon-btn side-ctl" id="repeat" type="button" title="Repeat" aria-label="Repeat"></button>
+    </div>
+    <div class="seek"><span id="t-now" class="num">0:00</span><input class="range" id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek"><span id="t-total" class="num">0:00</span></div>
+  </div>
+  <div class="extra">
+    <span class="tag quality" id="quality" hidden></span>
+    <button class="icon-btn" id="queue-btn" type="button" title="Queue" aria-label="Queue"></button>
+    <button class="icon-btn" id="mute" type="button" title="Mute" aria-label="Mute"></button>
+    <input class="range" id="volume" type="range" min="0" max="100" value="80" aria-label="Volume">
+  </div>
+  <div class="mini-progress"><i id="mini-progress"></i></div>
+</footer>
+
+<div class="full" id="full" hidden>
+  <div class="full-head"><button class="icon-btn" id="full-close" type="button" aria-label="Close"></button><span id="full-context">Now playing</span><button class="icon-btn" id="full-more" type="button" aria-label="More"></button></div>
+  <div class="full-art" id="full-art"></div>
+  <div class="full-info">
+    <div class="full-title"><div id="full-title"></div><button class="icon-btn" id="full-like" type="button" aria-label="Like"></button></div>
+    <div class="seek"><input class="range" id="full-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="full-now" class="num">0:00</span><span id="full-total" class="num">0:00</span></div>
+    <div class="ctl-row">
+      <button class="icon-btn" id="full-shuffle" type="button" aria-label="Shuffle"></button>
+      <button class="icon-btn" id="full-prev" type="button" aria-label="Previous"></button>
+      <button class="pp" id="full-pp" type="button" aria-label="Play"></button>
+      <button class="icon-btn" id="full-next" type="button" aria-label="Next"></button>
+      <button class="icon-btn" id="full-repeat" type="button" aria-label="Repeat"></button>
+    </div>
+    <div class="row-flex"><span class="tag" id="full-quality"></span><span class="spacer"></span><button class="icon-btn" id="full-queue" type="button" aria-label="Queue"></button></div>
+  </div>
+</div>
+
+<nav class="tabbar" id="tabbar">
+  <a href="#/home" data-nav="home"></a>
+  <a href="#/search" data-nav="search"></a>
+  <a href="#/library" data-nav="library"></a>
+  <a href="#/downloads" data-nav="downloads"></a>
+</nav>
+
+<dialog id="dialog"></dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="dropzone" id="dropzone" hidden>Drop audio files to add them to your library</div>
+<input type="file" id="file-input" accept="audio/*,.flac,.opus,.m4a,.wv,.ape,.mka" multiple hidden>
+<audio id="audio" preload="auto"></audio>
+</body>
+</html>

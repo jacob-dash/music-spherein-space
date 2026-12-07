@@ -2,4 +2,73 @@
 
 # music.spherein.space
 
-Created in [T3 Code](https://t3.codes).
+A private, Spotify-style music library: search YouTube Music's catalogue, download the
+audio once, then play it from any browser (or the home screen) behind the sphere-auth sign-in.
+
+```
+browser ─► Cloudflare ─► cloudflared ─► sphere-auth :8700 (enforce) ─► sphere-music :8860
+                                                                        ├ YouTube Music search (its web API)
+                                                                        ├ yt-dlp ─► ffmpeg -c copy ─► library folder
+                                                                        └ SQLite index (music.db)
+```
+
+## What it does
+
+- **Search** songs and albums (YouTube Music's own catalogue: official audio, album track lists).
+  Results show what's already in the library.
+- **Paste a link**: YouTube / YouTube Music videos, playlists and albums, SoundCloud, Bandcamp,
+  anything yt-dlp handles. **Spotify** playlist, album or track links are imported by matching each
+  song on YouTube Music (artist, title, length; Spotify's page lists up to 100 songs of a playlist).
+  Songs already in the library are reused, not downloaded twice.
+- **Upload** your own files (drag and drop anywhere): FLAC, ALAC, WAV, MP3, Opus… kept byte-for-byte.
+- **Play**: queue, shuffle, repeat, liked songs, playlists (drag to reorder, drag songs onto a
+  playlist in the sidebar), albums, artists, play counts, lock-screen / media-key controls,
+  loudness levelling, keyboard (Space, Shift+←/→ seek, Ctrl+←/→ skip, `/` search).
+  Installable to a phone's home screen.
+
+## Audio quality
+
+Nothing is ever re-encoded. yt-dlp takes the best audio stream the source has (on YouTube that
+is Opus at roughly 130–160 kbit/s, format 251, the highest YouTube serves without Premium) and
+ffmpeg only moves it into a tagged file (`-c copy`), so the stored audio is bit-for-bit what the
+source sent. FLAC/ALAC uploads stay lossless. Each track's loudness (EBU R128) is measured once;
+the player turns loud tracks down towards -14 LUFS instead of compressing anything.
+
+Browsers that can't play Opus or FLAC (older Safari) get a 256 kbit/s AAC copy made on first play
+and cached in `%LOCALAPPDATA%\sphere-music\cache`; the original file is untouched.
+
+Missing album, track number, year or cover are filled from Deezer's public catalogue.
+
+## Library layout
+
+```
+%USERPROFILE%\Music\Sphere Music\
+  Daft Punk\Discovery\01 One More Time.opus
+  Daft Punk\Discovery\cover.jpg                (one cover per album, 1200 px)
+  Rick Astley\Singles\Rick Astley - Song.opus  (+ Song.jpg)
+```
+
+Plain files any player can open. `MUSIC_LIBRARY` and `SPHERE_MUSIC_DATA` override the folders.
+
+## Running it
+
+| | |
+| --- | --- |
+| Service | scheduled task **SphereMusic** (`scripts/install.ps1` builds, installs and registers it; hidden via `sphere-music-hidden.vbs`, restarted within a minute if it exits) |
+| Binary | `%LOCALAPPDATA%\sphere-music\bin\sphere-music.exe` (Rust, about 5 MB, ~16 MB RAM idle) |
+| Tools | `yt-dlp.exe` in the same `bin` folder: fetched from the GitHub release with its SHA-256 checked, self-updated daily (`yt-dlp -U`). Uses Node for YouTube's player script. ffmpeg/ffprobe from `PATH` |
+| Data | `%LOCALAPPDATA%\sphere-music\`: `music.db`, `server.log`, `cache\`, `tmp\` |
+| Gateway | `music.spherein.space` in sphere-auth's `sphere.config.json`, `enforce` (icons and manifest open) |
+| Tunnel | `node scripts/tunnel-add.mjs add` / `remove` (one ingress rule + DNS record, other hosts probed before and after, rolled back if any gets worse) |
+| Status | `music` entry in Nova's `config.json` `services` (`/healthz`) |
+
+The server binds 127.0.0.1 only. Requests with the music host must carry the gateway's
+`X-Sphere-Auth` header (HMAC with `%LOCALAPPDATA%\sphere-auth\shared.key`, checked here too);
+loopback requests (`Host: 127.0.0.1`) come from this PC and are trusted. Writes from other
+origins are refused.
+
+Restart: stop `sphere-music.exe`, then `schtasks /Run /TN SphereMusic`. After code changes:
+`powershell -File scripts\install.ps1`.
+
+Download one thing at a time per worker, two workers. Most of a download's ~15–25 s is yt-dlp
+solving YouTube's player challenge; the transfer itself takes a second or two.
