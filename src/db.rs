@@ -214,10 +214,25 @@ pub fn add_job(c: &Connection, meta: &Value) -> rusqlite::Result<i64> {
     Ok(c.last_insert_rowid())
 }
 
-/// Takes the oldest queued job and marks it running.
+/// A song someone is listening to right now: its queued or running job (moved to the front of
+/// the queue), if there is one.
+pub fn bump_song_job(c: &Connection, video_id: &str) -> rusqlite::Result<Option<i64>> {
+    c.execute(
+        "UPDATE jobs SET meta=json_set(meta,'$.now',json('true')) WHERE status='queued' AND json_extract(meta,'$.video_id')=?1",
+        [video_id],
+    )?;
+    c.query_row(
+        "SELECT id FROM jobs WHERE status IN ('queued','running') AND json_extract(meta,'$.video_id')=?1 ORDER BY id LIMIT 1",
+        [video_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Takes the next queued job (songs being listened to first, then oldest) and marks it running.
 pub fn claim_job(c: &Connection) -> rusqlite::Result<Option<(i64, Value)>> {
     let j: Option<(i64, String)> = c
-        .query_row("SELECT id,meta FROM jobs WHERE status='queued' ORDER BY id LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT id,meta FROM jobs WHERE status='queued' ORDER BY json_extract(meta,'$.now') IS 1 DESC, id LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     Ok(match j {
         Some((id, meta)) => {
