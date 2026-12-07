@@ -54,13 +54,13 @@ Plain files any player can open. `MUSIC_LIBRARY` and `SPHERE_MUSIC_DATA` overrid
 
 | | |
 | --- | --- |
-| Service | scheduled task **SphereMusic** (`scripts/install.ps1` builds, installs and registers it; hidden via `sphere-music-hidden.vbs`, restarted within a minute if it exits) |
-| Binary | `%LOCALAPPDATA%\sphere-music\bin\sphere-music.exe` (Rust, about 5 MB, ~16 MB RAM idle) |
-| Tools | `yt-dlp.exe` in the same `bin` folder: fetched from the GitHub release with its SHA-256 checked, self-updated daily (`yt-dlp -U`). Uses Node for YouTube's player script. ffmpeg/ffprobe from `PATH` |
+| Service | scheduled task **SphereMusic** (`scripts/install.ps1` builds, installs and registers it). It starts the exe directly at logon and **every 5 minutes if it is not running**, and restarts it a minute after a crash |
+| Binary | `dist\sphere-music.exe` in this project (Rust, windowed build with no console, about 5 MB, ~16 MB RAM idle) |
+| Tools | `yt-dlp.exe` in `%LOCALAPPDATA%\sphere-music\bin`: the installer fetches it from the GitHub release with its SHA-256 checked; it updates itself daily (`yt-dlp -U`). Uses Node for YouTube's player script. ffmpeg/ffprobe from `PATH` |
 | Data | `%LOCALAPPDATA%\sphere-music\`: `music.db`, `server.log`, `cache\`, `tmp\` |
 | Gateway | `music.spherein.space` in sphere-auth's `sphere.config.json`, `enforce` (icons and manifest open) |
 | Tunnel | `node scripts/tunnel-add.mjs add` / `remove` (one ingress rule + DNS record, other hosts probed before and after, rolled back if any gets worse) |
-| Status | `music` entry in Nova's `config.json` `services` (`/healthz`) |
+| Status | `music` entry in Nova's `config.json` `services`: shown on status.spherein.space; Nova's repair loop opens a repair job if it stays down past the task's own restarts |
 
 The server binds 127.0.0.1 only. Requests with the music host must carry the gateway's
 `X-Sphere-Auth` header (HMAC with `%LOCALAPPDATA%\sphere-auth\shared.key`, checked here too);
@@ -69,6 +69,12 @@ origins are refused.
 
 Restart: stop `sphere-music.exe`, then `schtasks /Run /TN SphereMusic`. After code changes:
 `powershell -File scripts\install.ps1`.
+
+**Windows Defender:** on 2026-12-07 Defender's ML heuristic quarantined an earlier copy as
+`Trojan:Win32/Bearfoos.A!ml` (a false positive) while it ran from AppData, launched hidden through
+wscript/cmd and downloading `yt-dlp.exe` itself. The install now runs from the project folder, is
+started directly by the task and leaves downloading yt-dlp to the installer. If the exe ever goes
+missing, check `Get-MpThreatDetection`, then rerun the installer.
 
 Download one thing at a time per worker, two workers. Most of a download's ~15–25 s is yt-dlp
 solving YouTube's player challenge; the transfer itself takes a second or two.
