@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // sphere-music: music.spherein.space. A private Spotify-style library.
 //
 //   browser ─► Cloudflare ─► cloudflared ─► sphere-auth (8700, enforce) ─► here (127.0.0.1:8860)
@@ -35,7 +36,18 @@ const PORT: u16 = 8860;
 
 #[macro_export]
 macro_rules! log {
-    ($($t:tt)*) => { println!("{} {}", $crate::stamp(), format!($($t)*)) };
+    ($($t:tt)*) => { $crate::log_line(&format!($($t)*)) };
+}
+
+static LOG: std::sync::OnceLock<Mutex<std::fs::File>> = std::sync::OnceLock::new();
+/// Appends to %LOCALAPPDATA%sphere-musicserver.log (there is no console in release builds).
+pub fn log_line(msg: &str) {
+    let line = format!("{} {}
+", stamp(), msg);
+    match LOG.get() {
+        Some(f) => { use std::io::Write; let _ = f.lock().map(|mut f| f.write_all(line.as_bytes())); }
+        None => print!("{line}"),
+    }
 }
 
 pub fn stamp() -> String {
@@ -113,6 +125,10 @@ async fn main() {
     for d in [&paths.data, &paths.library, &paths.tmp, &paths.cache, &paths.data.join("bin")] {
         std::fs::create_dir_all(d).expect("creating data folders");
     }
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(paths.data.join("server.log")) {
+        let _ = LOG.set(Mutex::new(f));
+    }
+    std::panic::set_hook(Box::new(|p| log_line(&format!("panic: {p}"))));
     let _ = std::fs::remove_dir_all(&paths.tmp);
     let _ = std::fs::create_dir_all(&paths.tmp);
     let conn = db::open(&paths.data.join("music.db")).expect("opening music.db");
@@ -676,15 +692,11 @@ async fn cover(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, req: Requ
 use db::Track;
 
 // ---------------------------------------------------------------- yt-dlp ----
-// YouTube changes often; yt-dlp is fetched if missing (SHA-256 checked against the release's
-// SHA2-256SUMS) and self-updated once a day.
+// YouTube changes often; yt-dlp (installed by scripts/install.ps1) self-updates once a day.
 async fn keep_ytdlp_current(app: Arc<App>) {
     loop {
         if !app.paths.ytdlp.exists() {
-            match fetch_ytdlp(&app).await {
-                Ok(()) => log!("yt-dlp installed"),
-                Err(e) => log!("yt-dlp install failed: {e}"),
-            }
+            log!("yt-dlp is missing from {}; run scripts/install.ps1", app.paths.ytdlp.display());
         } else {
             let mut c = tokio::process::Command::new(&app.paths.ytdlp);
             c.arg("-U").kill_on_drop(true);
@@ -703,21 +715,3 @@ async fn keep_ytdlp_current(app: Arc<App>) {
         tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
     }
 }
-
-async fn fetch_ytdlp(app: &App) -> Result<(), String> {
-    let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
-    let get = |u: String| async move {
-        let r = app.http.get(&u).timeout(Duration::from_secs(300)).send().await.map_err(|e| e.to_string())?;
-        if !r.status().is_success() { return Err(format!("{u}: {}", r.status())); }
-        r.bytes().await.map_err(|e| e.to_string())
-    };
-    let sums = String::from_utf8_lossy(&get(format!("{base}/SHA2-256SUMS")).await?).into_owned();
-    let want = sums.lines().find(|l| l.trim_end().ends_with(" yt-dlp.exe")).and_then(|l| l.split_whitespace().next()).ok_or("no checksum for yt-dlp.exe")?.to_lowercase();
-    let exe = get(format!("{base}/yt-dlp.exe")).await?;
-    let got: String = Sha256::digest(&exe).iter().map(|b| format!("{b:02x}")).collect();
-    if got != want { return Err("checksum mismatch".into()); }
-    let part = app.paths.ytdlp.with_extension("part");
-    std::fs::write(&part, &exe).map_err(|e| e.to_string())?;
-    std::fs::rename(&part, &app.paths.ytdlp).map_err(|e| e.to_string())
-}
-
