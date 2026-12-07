@@ -16,6 +16,10 @@ browser ─► Cloudflare ─► cloudflared ─► sphere-auth :8700 (enforce) 
 
 - **Search** songs and albums (YouTube Music's own catalogue: official audio, album track lists).
   Results show what's already in the library.
+- **Play before it's downloaded**: clicking a song from search or a YouTube Music album plays it
+  straight away through YouTube's embedded player (hidden), while the server downloads it ahead of
+  anything else queued. When the file lands, playback moves to the local copy at the same spot.
+  If YouTube won't embed a song, it starts as soon as the download finishes.
 - **Paste a link**: YouTube / YouTube Music videos, playlists and albums, SoundCloud, Bandcamp,
   anything yt-dlp handles. **Spotify** playlist, album or track links are imported by matching each
   song on YouTube Music (artist, title, length; Spotify's page lists up to 100 songs of a playlist).
@@ -64,8 +68,17 @@ Plain files any player can open. `MUSIC_LIBRARY` and `SPHERE_MUSIC_DATA` overrid
 
 The server binds 127.0.0.1 only. Requests with the music host must carry the gateway's
 `X-Sphere-Auth` header (HMAC with `%LOCALAPPDATA%\sphere-auth\shared.key`, checked here too);
-loopback requests (`Host: 127.0.0.1`) come from this PC and are trusted. Writes from other
-origins are refused.
+loopback requests (`Host: 127.0.0.1`, with no forwarding headers) come from this PC and are
+trusted. Writes must carry the exact `Origin` of the address they were sent to (only local tools
+without an `Origin` are excused), so other websites cannot post to it.
+
+Pasted links and cover URLs may only name public internet addresses (`src/net.rs`): private,
+loopback and link-local addresses are refused before yt-dlp runs, and the server's own HTTP
+client refuses them on every lookup and redirect. yt-dlp's own traffic, redirects included, goes
+through a small proxy inside the server that connects only to public addresses. Uploads and
+downloads must be real audio containers (playlist formats such as HLS are rejected, and ffmpeg
+may only open local files). The page loads no outside scripts (`script-src 'self'`): the
+play-before-download player talks to YouTube's embed with `postMessage`.
 
 Restart: stop `sphere-music.exe`, then `schtasks /Run /TN SphereMusic`. After code changes:
 `powershell -File scripts\install.ps1`.

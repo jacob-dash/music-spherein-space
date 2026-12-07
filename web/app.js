@@ -1,5 +1,6 @@
 // Music: the player. One page, hash routes, no framework, no external requests except cover
-// thumbnails in search results. Audio comes from /stream/<id> exactly as stored.
+// thumbnails in search results and YouTube's embedded player (only while a song that isn't in the
+// library yet plays). Library audio comes from /stream/<id> exactly as stored.
 'use strict';
 const $ = (id) => document.getElementById(id);
 const audio = $('audio');
@@ -14,7 +15,7 @@ const ICONS = {
   download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   downloadCircle: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v8M8.5 12l3.5 3.5 3.5-3.5"/>',
   check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
-  checkCircle: '<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="m8 12.3 2.7 2.7L16 9.7" stroke="#0d0d0d"/>',
+  checkCircle: '<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="m8 12.3 2.7 2.7L16 9.7" stroke="#1b1a18"/>',
   play: '<path fill="currentColor" stroke="none" d="M7 4.5v15a1 1 0 0 0 1.5.86l12.4-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/>',
   pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>',
   next: '<path fill="currentColor" stroke="none" d="M5 5.2v13.6a.8.8 0 0 0 1.24.67L16 13v5.5a1 1 0 0 0 2 0v-13a1 1 0 0 0-2 0V11L6.24 4.53A.8.8 0 0 0 5 5.2z"/>',
@@ -142,13 +143,28 @@ async function loadState() {
   S.activeJobs = j.active_jobs;
   S.libBytes = j.library_bytes;
   S.libraryPath = j.library_path;
+  S.bySource = new Map(j.tracks.filter((t) => t.source_id).map((t) => [t.source_id, t.id]));
   S.loaded = true;
   if (S.target && !S.playlists.some((p) => String(p.id) === String(S.target))) S.target = '';
   drawSidebar();
   drawBadge();
+  Q.relink();
   drawNowPlaying();
 }
-const T = (id) => S.tracks.get(id);
+// Songs played from search before they're in the library: id "yt:<video id>", streamed from
+// YouTube while they download (see YTP), swapped for the library track once it lands.
+const previews = new Map();
+const T = (id) => S.tracks.get(id) || previews.get(id);
+function previewOf(s, opts = {}) {
+  if (s.track_id) return s.track_id;
+  const id = `yt:${s.video_id}`;
+  if (S.bySource?.has(id)) return S.bySource.get(id);
+  if (!previews.has(id)) {
+    previews.set(id, { id, preview: true, video_id: s.video_id, title: s.title, artist: s.artist || '', album: s.album || opts.album || '',
+      art: s.cover || opts.cover || null, duration: s.duration || 0, liked: false });
+  }
+  return id;
+}
 const albumKey = (t) => `${t.album_artist || t.artist}\u0001${t.album}`;
 function albums() {
   const m = new Map();
@@ -181,6 +197,7 @@ function artists() {
 
 // ----------------------------------------------------------------- covers ----
 function cover(t, cls = '') {
+  if (t?.preview) return remoteCover(t.art, cls);
   const id = typeof t === 'number' ? t : t?.cover ? t.id : null;
   const box = el('div', { class: `cover ${cls}` });
   if (id) {
@@ -421,6 +438,17 @@ async function downloadSong(s, btn) {
     toast(`Downloading “${s.title}”`);
   } catch (e) { toast(e.message); }
 }
+// A song played before it's in the library: download it now, ahead of anything else queued.
+function fetchNow(t) {
+  if (t.requested) return;
+  t.requested = true;
+  const body = { video_id: t.video_id, title: t.title, artist: t.artist, album: t.album || null, cover: t.art, duration: t.duration, now: true };
+  if (S.target) body.playlist_id = +S.target;
+  api('/api/download', { body }).then(() => {
+    S.jobs.push({ status: 'queued', meta: { video_id: t.video_id } });
+    S.activeJobs++; drawBadge(); refreshSearchState(); pollSoon();
+  }).catch((e) => { t.requested = false; toast(e.message); });
+}
 async function downloadAlbum(browseId, opts = {}) {
   try {
     const body = { browse_id: browseId, new_playlist: !!opts.newPlaylist };
@@ -518,27 +546,143 @@ function streamUrl(t) {
   const native = { opus: canPlay.opus, vorbis: canPlay.vorbis, flac: canPlay.flac, aac: true, mp3: true, alac: !!audio.canPlayType('audio/mp4; codecs="alac"'), pcm_s16le: true, pcm_s24le: true }[t.codec];
   return `/stream/${t.id}${native ? '' : '?fmt=aac'}`;
 }
+
+// A minimal driver for YouTube's embed, talking to it with postMessage (the same messages
+// YouTube's iframe_api script sends), so the page never loads a script from YouTube and the CSP
+// can stay script-src 'self'. Only messages from that iframe and from www.youtube.com count.
+const YT_ORIGIN = 'https://www.youtube.com';
+function ytPlayer(frame, events) {
+  const st = { time: 0, at: 0, duration: 0, state: -1, ready: false };
+  const send = (func, args = []) => frame.contentWindow?.postMessage(JSON.stringify({ event: 'command', func, args, id: 1, channel: 'widget' }), YT_ORIGIN);
+  const onMsg = (e) => {
+    if (e.origin !== YT_ORIGIN || e.source !== frame.contentWindow) return;
+    let m; try { m = typeof e.data === 'string' ? JSON.parse(e.data) : e.data; } catch { return; }
+    if (!m || typeof m !== 'object') return;
+    clearInterval(hello);
+    const info = m.info && typeof m.info === 'object' ? m.info : {};
+    if (typeof info.currentTime === 'number') { st.time = info.currentTime; st.at = performance.now(); }
+    if (typeof info.duration === 'number') st.duration = info.duration;
+    if (typeof info.playerState === 'number' && info.playerState !== st.state) { st.state = info.playerState; events.onStateChange?.({ data: st.state }); }
+    if (m.event === 'onReady' && !st.ready) {
+      st.ready = true;
+      for (const ev of ['onStateChange', 'onError']) send('addEventListener', [ev]);
+      events.onReady?.();
+    } else if (m.event === 'onStateChange' && typeof m.info === 'number' && m.info !== st.state) {
+      st.state = m.info; events.onStateChange?.({ data: st.state });
+    } else if (m.event === 'onError') events.onError?.({ data: m.info });
+  };
+  window.addEventListener('message', onMsg);
+  // Until the player answers, keep telling it someone is listening (as iframe_api does).
+  const listen = () => frame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), YT_ORIGIN);
+  let hello = 0;
+  frame.addEventListener('load', () => { clearInterval(hello); listen(); hello = setInterval(listen, 250); });
+  return {
+    loadVideoById: (o) => { st.time = o.startSeconds || 0; st.at = performance.now(); send('loadVideoById', [o]); },
+    cueVideoById: (o) => { st.time = o.startSeconds || 0; st.at = performance.now(); send('cueVideoById', [o]); },
+    playVideo: () => send('playVideo'),
+    pauseVideo: () => send('pauseVideo'),
+    stopVideo: () => send('stopVideo'),
+    seekTo: (t, ahead) => { st.time = t; st.at = performance.now(); send('seekTo', [t, ahead]); },
+    setVolume: (v) => send('setVolume', [v]),
+    getCurrentTime: () => st.time + (st.state === 1 ? (performance.now() - st.at) / 1000 : 0),
+    getDuration: () => st.duration,
+  };
+}
+
+// YouTube's embedded player, for songs that aren't downloaded yet. It sits invisible behind the
+// page and plays while the download runs; Q.handoff then moves playback to the local file.
+const YTP = {
+  player: null, ok: false, want: null, playing: false, tick: 0, guard: 0,
+  async play(vid, start, autoplay) {
+    this.want = { vid, start, autoplay }; this.setPlaying(false);
+    clearTimeout(this.guard);
+    if (autoplay) this.guard = setTimeout(() => { if (!this.playing) this.fail(vid); }, 12000);
+    if (!this.player) {
+      const f = el('iframe', { class: 'yt-frame', title: 'YouTube player', 'aria-hidden': 'true', tabindex: '-1',
+        allow: 'autoplay; encrypted-media', referrerpolicy: 'strict-origin-when-cross-origin',
+        src: `https://www.youtube.com/embed/?enablejsapi=1&playsinline=1&controls=0&disablekb=1&rel=0&origin=${encodeURIComponent(location.origin)}` });
+      document.body.append(f);
+      this.player = ytPlayer(f, {
+        onReady: () => { this.ok = true; applyVolume(); this.sync(); },
+        onStateChange: (e) => this.state(e.data),
+        onError: () => this.fail(this.want?.vid),
+      });
+    } else if (this.ok) this.sync();
+  },
+  sync() {
+    const w = this.want; if (!w || !this.ok) return;
+    const o = { videoId: w.vid, startSeconds: w.start || 0 };
+    if (w.autoplay) this.player.loadVideoById(o); else this.player.cueVideoById(o);
+  },
+  state(st) {
+    if (!this.want) return;
+    if (st === 1) { clearTimeout(this.guard); this.setPlaying(true); }
+    else if (st === 2) this.setPlaying(false);
+    else if (st === 0) { this.setPlaying(false); if (P.yt) Q.next(true); }
+  },
+  setPlaying(on) {
+    if (this.playing === on) return;
+    this.playing = on;
+    clearInterval(this.tick);
+    if (on) this.tick = setInterval(() => { if (P.yt) onTime(); }, 500);
+    if (P.yt) { if (on) onPlay(); else onPause(); }
+  },
+  fail(vid) {
+    if (!vid || this.want?.vid !== vid) return;
+    clearTimeout(this.guard); this.setPlaying(false);
+    if (this.ok) try { this.player.stopVideo(); } catch { /* */ }
+    if (!P.yt) return;
+    Q.waiting = true;
+    toast('YouTube won\'t stream this one here. It plays as soon as it\'s downloaded.');
+    drawNowPlaying();
+  },
+  stop() {
+    this.want = null; clearTimeout(this.guard); this.setPlaying(false);
+    if (this.ok) try { this.player.stopVideo(); } catch { /* */ }
+  },
+  live() { return this.ok && !!this.want; },
+  time() { return this.live() ? this.player.getCurrentTime() || 0 : 0; },
+  duration() { return this.live() ? this.player.getDuration() || 0 : 0; },
+  seek(t) { if (this.live()) this.player.seekTo(t, true); },
+  resume() { if (Q.waiting || !this.want) return; if (this.ok) this.player.playVideo(); else this.want.autoplay = true; },
+  pause() { if (!this.want) return; if (this.ok) this.player.pauseVideo(); else this.want.autoplay = false; },
+  volume(v) { if (this.ok) this.player.setVolume(Math.round(v * 100)); },
+};
+// Whichever engine plays the current song: the <audio> element, or YouTube for a preview.
+const P = {
+  get yt() { return !!T(Q.current)?.preview; },
+  get paused() { return this.yt ? !YTP.playing : audio.paused; },
+  play() { if (this.yt) YTP.resume(); else audio.play().catch(() => {}); },
+  pause() { if (this.yt) YTP.pause(); else audio.pause(); },
+  get time() { return this.yt ? YTP.time() : audio.currentTime || 0; },
+  set time(v) { if (this.yt) YTP.seek(v); else audio.currentTime = v; },
+  get duration() { return (this.yt ? YTP.duration() : audio.duration) || 0; },
+};
+let swapTok = 0;
 const Q = {
-  ctx: [], orig: [], index: -1, upNext: [], current: null, label: '', href: '', shuffle: false, repeat: 'off', playing: false, counted: false,
+  ctx: [], orig: [], index: -1, upNext: [], current: null, label: '', href: '', shuffle: false, repeat: 'off', playing: false, counted: false, waiting: false,
   save() {
+    const used = new Set([...this.ctx, ...this.upNext, this.current]);
     store.set('queue', { ctx: this.ctx, orig: this.orig, index: this.index, upNext: this.upNext, current: this.current, label: this.label,
-      href: this.href, shuffle: this.shuffle, repeat: this.repeat, time: audio.currentTime || 0 });
+      href: this.href, shuffle: this.shuffle, repeat: this.repeat, time: P.time, previews: [...previews.values()].filter((x) => used.has(x.id)) });
   },
   restore() {
     const q = store.get('queue', null);
     if (!q) return;
+    for (const x of q.previews || []) previews.set(x.id, { ...x, requested: false });
+    this.relink();
     Object.assign(this, { ctx: q.ctx || [], orig: q.orig || [], index: q.index ?? -1, upNext: q.upNext || [], label: q.label || '', href: q.href || '', shuffle: !!q.shuffle, repeat: q.repeat || 'off' });
     this.clean();
     if (q.current && T(q.current)) this.load(q.current, q.time || 0, false);
   },
   clean() {
-    const ok = (id) => S.tracks.has(id);
+    const ok = (id) => !!T(id);
     const cur = this.ctx[this.index];
     this.ctx = this.ctx.filter(ok); this.orig = this.orig.filter(ok); this.upNext = this.upNext.filter(ok);
     this.index = Math.max(-1, this.ctx.indexOf(cur));
   },
   forget(id) {
-    if (this.current === id) { audio.pause(); audio.removeAttribute('src'); this.current = null; }
+    if (this.current === id) { YTP.stop(); audio.pause(); audio.removeAttribute('src'); this.current = null; }
     S.tracks.delete(id); this.clean(); drawNowPlaying(); drawQueue();
   },
   playList(ids, start, label, href) {
@@ -550,33 +694,64 @@ const Q = {
     this.load(this.ctx[this.index], 0, true);
   },
   load(id, time = 0, autoplay = true) {
+    id = S.bySource?.get(id) || id;
     const t = T(id); if (!t) return;
-    this.current = id; this.counted = false;
-    audio.src = streamUrl(t);
+    this.current = id; this.counted = false; this.waiting = false; this.playing = false; swapTok++;
+    if (t.preview) {
+      audio.pause(); audio.removeAttribute('src'); audio.load();
+      fetchNow(t);
+      YTP.play(t.video_id, time, autoplay);
+    } else {
+      YTP.stop();
+      audio.src = streamUrl(t);
+      if (time) audio.addEventListener('loadedmetadata', () => { audio.currentTime = time; }, { once: true });
+      if (autoplay) audio.play().catch(() => {});
+    }
     applyVolume();
-    if (time) audio.addEventListener('loadedmetadata', () => { audio.currentTime = time; }, { once: true });
-    if (autoplay) audio.play().catch(() => {});
     drawNowPlaying(); drawQueue(); markPlaying(); this.save();
+  },
+  // Downloads that landed: queued previews become their library tracks.
+  relink() {
+    const m = (id) => S.bySource?.get(id) || id;
+    this.ctx = this.ctx.map(m); this.orig = this.orig.map(m); this.upNext = this.upNext.map(m);
+    const cur = this.current;
+    if (cur != null && m(cur) !== cur && previews.has(cur)) this.handoff(cur, m(cur));
+  },
+  // The song finished downloading while YouTube streamed it: carry on from the same spot in the
+  // local file. YouTube keeps playing until the file is ready, so the switch is nearly seamless.
+  handoff(pid, lid) {
+    const tok = ++swapTok;
+    audio.addEventListener('canplay', () => {
+      if (tok !== swapTok || this.current !== pid) return;
+      const playing = YTP.playing || this.waiting, at = this.waiting ? 0 : YTP.time();
+      this.current = lid; this.waiting = false;
+      YTP.stop();
+      if (at) audio.currentTime = at;
+      applyVolume();
+      if (playing) audio.play().catch(() => {}); else this.playing = false;
+      drawNowPlaying(); drawQueue(); markPlaying(); this.save();
+    }, { once: true });
+    audio.src = streamUrl(T(lid));
   },
   toggle() {
     if (!this.current) {
       const ids = S.order; if (ids.length) this.playList(ids, 0, 'Library', '#/library');
       return;
     }
-    if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+    if (P.paused) P.play(); else P.pause();
   },
   next(auto = false) {
-    if (auto && this.repeat === 'one') { audio.currentTime = 0; audio.play(); return; }
+    if (auto && this.repeat === 'one') { P.time = 0; P.play(); return; }
     if (this.upNext.length) return this.load(this.upNext.shift());
     if (this.index + 1 < this.ctx.length) { this.index++; return this.load(this.ctx[this.index]); }
     if (this.repeat === 'all' && this.ctx.length) {
       if (this.shuffle) this.ctx = shuffled(this.orig);
       this.index = 0; return this.load(this.ctx[0]);
     }
-    if (auto) { audio.pause(); audio.currentTime = 0; this.index = Math.max(0, this.index); }
+    if (auto) { P.pause(); P.time = 0; this.index = Math.max(0, this.index); }
   },
   prev() {
-    if (audio.currentTime > 3 || this.index <= 0) { audio.currentTime = 0; return; }
+    if (P.time > 3 || this.index <= 0) { P.time = 0; return; }
     this.index--; this.load(this.ctx[this.index]);
   },
   playNext(ids) { this.upNext.unshift(...ids); if (!this.current) this.next(); drawQueue(); this.save(); },
@@ -598,44 +773,48 @@ function gainFor(t) {
   return Math.min(1, Math.pow(10, (-14 - t.loudness) / 20));
 }
 function applyVolume() {
-  audio.volume = muted ? 0 : Math.min(1, volume * volume * gainFor(T(Q.current)));
-  const v = $('volume'); v.value = Math.round(volume * 100); v.style.setProperty('--p', `${muted ? 0 : volume * 100}%`);
+  const v = muted ? 0 : Math.min(1, volume * volume * gainFor(T(Q.current)));
+  audio.volume = v; YTP.volume(v);
+  const r = $('volume'); r.value = Math.round(volume * 100); r.style.setProperty('--p', `${muted ? 0 : volume * 100}%`);
   setIcon($('mute'), muted || volume === 0 ? 'mute' : volume < 0.5 ? 'volumeLow' : 'volume');
 }
 $('volume').addEventListener('input', (e) => { volume = e.target.value / 100; muted = false; applyVolume(); store.set('volume', volume); });
 $('mute').addEventListener('click', () => { muted = !muted; applyVolume(); });
 
-audio.addEventListener('play', () => { Q.playing = true; drawControls(); markPlaying(); });
-audio.addEventListener('pause', () => { Q.playing = false; drawControls(); markPlaying(); Q.save(); });
-audio.addEventListener('ended', () => Q.next(true));
+function onPlay() { Q.playing = true; drawControls(); markPlaying(); }
+function onPause() { Q.playing = false; drawControls(); markPlaying(); Q.save(); }
+audio.addEventListener('play', () => { if (!P.yt) onPlay(); });
+audio.addEventListener('pause', () => { if (!P.yt) onPause(); });
+audio.addEventListener('ended', () => { if (!P.yt) Q.next(true); });
 audio.addEventListener('error', () => {
-  if (!Q.current) return;
+  if (!Q.current || P.yt || !audio.getAttribute('src')) return;
   const t = T(Q.current);
   // A browser that claims Opus/FLAC support but fails: try the AAC copy once.
   if (t && !audio.src.includes('fmt=aac')) { const at = audio.currentTime; audio.src = `/stream/${t.id}?fmt=aac`; if (at) audio.currentTime = at; audio.play().catch(() => {}); return; }
   toast('Could not play this track'); setTimeout(() => Q.next(true), 1000);
 });
 let lastSave = 0;
-audio.addEventListener('timeupdate', () => {
+function onTime() {
   drawProgress();
   const t = T(Q.current);
-  if (t && !Q.counted && (audio.currentTime > 30 || audio.currentTime > t.duration / 2)) {
+  if (t && !t.preview && !Q.counted && (P.time > 30 || P.time > t.duration / 2)) {
     Q.counted = true;
     api(`/api/tracks/${t.id}/play`, { body: {} }).then(() => { t.plays++; t.last_played = Date.now() / 1000 | 0; }).catch(() => {});
   }
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); Q.save(); }
-});
-audio.addEventListener('durationchange', drawProgress);
+}
+audio.addEventListener('timeupdate', () => { if (!P.yt) onTime(); });
+audio.addEventListener('durationchange', () => { if (!P.yt) drawProgress(); });
 addEventListener('pagehide', () => Q.save());
 
 let seeking = false;
 for (const id of ['seek', 'full-seek']) {
   const r = $(id);
-  r.addEventListener('input', () => { seeking = true; const d = audio.duration || T(Q.current)?.duration || 0; r.style.setProperty('--p', `${r.value / 10}%`); $(id === 'seek' ? 't-now' : 'full-now').textContent = dur((r.value / 1000) * d); });
-  r.addEventListener('change', () => { const d = audio.duration || 0; if (d) audio.currentTime = (r.value / 1000) * d; seeking = false; });
+  r.addEventListener('input', () => { seeking = true; const d = P.duration || T(Q.current)?.duration || 0; r.style.setProperty('--p', `${r.value / 10}%`); $(id === 'seek' ? 't-now' : 'full-now').textContent = dur((r.value / 1000) * d); });
+  r.addEventListener('change', () => { const d = P.duration; if (d) P.time = (r.value / 1000) * d; seeking = false; });
 }
 function drawProgress() {
-  const d = audio.duration || T(Q.current)?.duration || 0, c = audio.currentTime || 0;
+  const d = P.duration || T(Q.current)?.duration || 0, c = P.time;
   const p = d ? (c / d) * 100 : 0;
   if (!seeking) {
     for (const id of ['seek', 'full-seek']) { const r = $(id); r.value = Math.round(p * 10); r.style.setProperty('--p', `${p}%`); }
@@ -666,16 +845,20 @@ function drawNowPlaying() {
     np.replaceChildren(); $('quality').hidden = true;
     document.title = 'Music'; drawControls(); return;
   }
-  const openFull = () => { if (matchMedia('(max-width: 760px)').matches) openFullPlayer(); else if (t.album) location.hash = `#/album/${encodeURIComponent(albumKey(t))}`; };
+  const openFull = () => { if (matchMedia('(max-width: 760px)').matches) openFullPlayer(); else if (t.album && !t.preview) location.hash = `#/album/${encodeURIComponent(albumKey(t))}`; };
   np.replaceChildren(
     el('div', { onclick: openFull }, cover(t)),
     el('div', { class: 'np-text', onclick: (e) => { if (!e.target.closest('a')) openFull(); } },
-      el('b', {}, t.album ? el('a', { href: `#/album/${encodeURIComponent(albumKey(t))}`, text: t.title }) : t.title),
+      el('b', {}, t.album && !t.preview ? el('a', { href: `#/album/${encodeURIComponent(albumKey(t))}`, text: t.title }) : t.title),
       el('small', {}, artistLinks(t.artist))),
-    iconBtn(t.liked ? 'heartFill' : 'heart', t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', () => like(t), t.liked ? 'liked' : ''),
+    t.preview ? null : iconBtn(t.liked ? 'heartFill' : 'heart', t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', () => like(t), t.liked ? 'liked' : ''),
   );
-  const q = $('quality'); q.hidden = false; q.textContent = quality(t); q.title = `Stored as ${quality(t)}${t.loudness != null ? ` · ${t.loudness} LUFS` : ''}`;
-  $('full-quality').textContent = quality(t);
+  const q = $('quality'); q.hidden = false;
+  if (t.preview) {
+    q.textContent = Q.waiting ? 'Downloading…' : 'YouTube';
+    q.title = Q.waiting ? 'Plays as soon as the download finishes' : 'Streaming from YouTube while it downloads; switches to your copy when it lands';
+  } else { q.textContent = quality(t); q.title = `Stored as ${quality(t)}${t.loudness != null ? ` · ${t.loudness} LUFS` : ''}`; }
+  $('full-quality').textContent = q.textContent;
   document.title = `${t.title} · ${t.artist || 'Music'}`;
   const player = $('player'); player.style.removeProperty('--tint'); tint(player, t.cover ? t.id : null);
   drawFull();
@@ -683,7 +866,7 @@ function drawNowPlaying() {
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({
       title: t.title, artist: t.artist, album: t.album,
-      artwork: t.cover ? [{ src: `/cover/${t.id}`, sizes: '1200x1200', type: 'image/jpeg' }] : [],
+      artwork: t.preview ? (t.art ? [{ src: t.art }] : []) : t.cover ? [{ src: `/cover/${t.id}`, sizes: '1200x1200', type: 'image/jpeg' }] : [],
     });
   }
 }
@@ -691,7 +874,7 @@ function drawFull() {
   const t = T(Q.current); if (!t) return;
   $('full-art').replaceChildren(cover(t));
   $('full-title').replaceChildren(el('b', { text: t.title }), el('small', { text: t.artist }));
-  const lk = $('full-like'); setIcon(lk, t.liked ? 'heartFill' : 'heart'); lk.classList.toggle('liked', t.liked);
+  const lk = $('full-like'); setIcon(lk, t.liked ? 'heartFill' : 'heart'); lk.classList.toggle('liked', t.liked); lk.hidden = !!t.preview;
   $('full-context').textContent = Q.label || 'Now playing';
   const f = $('full'); f.style.removeProperty('--tint'); tint(f, t.cover ? t.id : null);
 }
@@ -699,8 +882,8 @@ function openFullPlayer() { drawFull(); $('full').hidden = false; history.pushSt
 function closeFullPlayer() { if (!$('full').hidden) { $('full').hidden = true; if (history.state?.full) history.back(); } }
 addEventListener('popstate', () => { $('full').hidden = true; });
 $('full-close').append(icon('down')); $('full-close').onclick = closeFullPlayer;
-$('full-more').append(icon('more')); $('full-more').onclick = (e) => { const t = T(Q.current); if (t) trackMenu(e, t); };
-$('full-like').onclick = () => { const t = T(Q.current); if (t) like(t).then(drawFull); };
+$('full-more').append(icon('more')); $('full-more').onclick = (e) => { const t = T(Q.current); if (t && !t.preview) trackMenu(e, t); };
+$('full-like').onclick = () => { const t = T(Q.current); if (t && !t.preview) like(t).then(drawFull); };
 $('full-queue').append(icon('queue')); $('full-queue').onclick = () => { closeFullPlayer(); toggleQueue(true); };
 for (const p of ['', 'full-']) {
   $(p + 'pp').onclick = () => Q.toggle();
@@ -711,14 +894,14 @@ for (const p of ['', 'full-']) {
 }
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession;
-  ms.setActionHandler('play', () => audio.play());
-  ms.setActionHandler('pause', () => audio.pause());
+  ms.setActionHandler('play', () => P.play());
+  ms.setActionHandler('pause', () => P.pause());
   ms.setActionHandler('nexttrack', () => Q.next());
   ms.setActionHandler('previoustrack', () => Q.prev());
-  try { ms.setActionHandler('seekto', (d) => { audio.currentTime = d.seekTime; }); } catch { /* */ }
+  try { ms.setActionHandler('seekto', (d) => { P.time = d.seekTime; }); } catch { /* */ }
 }
 function markPlaying() {
-  if (['library', 'liked', 'playlist', 'album', 'artist', 'home'].includes(route().name)) rerender(true);
+  if (['library', 'liked', 'playlist', 'album', 'artist', 'home', 'search', 'remote-album'].includes(route().name)) rerender(true);
 }
 
 // queue panel
@@ -734,7 +917,7 @@ function drawQueue() {
   const list = $('queue-list');
   const item = (id, onplay, onremove, now) => {
     const t = T(id); if (!t) return null;
-    return el('div', { class: `qi ${now ? 'now' : ''}`, onclick: onplay, oncontextmenu: (e) => trackMenu(e, t) }, cover(t),
+    return el('div', { class: `qi ${now ? 'now' : ''}`, onclick: onplay, oncontextmenu: (e) => { if (!t.preview) trackMenu(e, t); } }, cover(t),
       el('div', {}, el('b', { text: t.title }), el('small', { text: t.artist })),
       onremove ? iconBtn('close', 'Remove from queue', onremove) : el('span'));
   };
@@ -754,8 +937,8 @@ addEventListener('keydown', (e) => {
   if (e.key === ' ') { e.preventDefault(); Q.toggle(); }
   else if (e.key === 'ArrowRight' && (e.ctrlKey || e.altKey)) Q.next();
   else if (e.key === 'ArrowLeft' && (e.ctrlKey || e.altKey)) Q.prev();
-  else if (e.key === 'ArrowRight' && e.shiftKey) audio.currentTime += 10;
-  else if (e.key === 'ArrowLeft' && e.shiftKey) audio.currentTime -= 10;
+  else if (e.key === 'ArrowRight' && e.shiftKey) P.time += 10;
+  else if (e.key === 'ArrowLeft' && e.shiftKey) P.time = Math.max(0, P.time - 10);
   else if (e.key === '/') { e.preventDefault(); location.hash = '#/search'; setTimeout(() => searchInput?.focus()); }
   else if (e.key === 'Escape') { closeMenu(); closeFullPlayer(); }
 });
@@ -908,7 +1091,7 @@ function setSearch(q, type, push) {
 }
 function searchResults(q) {
   if (!q) {
-    const out = [el('p', { class: 'hint', text: 'Search YouTube Music\'s catalogue. Downloads keep the original audio stream (Opus, about 130–160 kbit/s from YouTube Music), untouched. Upload FLAC or other files for lossless.' })];
+    const out = [el('p', { class: 'hint', text: 'Search YouTube Music\'s catalogue. Play any song right away: it streams from YouTube while it downloads to your library. Downloads keep the original audio stream (Opus, about 130–160 kbit/s from YouTube Music), untouched. Upload FLAC or other files for lossless.' })];
     if (S.playlists.length || S.tracks.size) out.push(el('div', { class: 'section-head' }, el('h2', { text: 'Browse your library' })), el('div', { class: 'cards' }, albums().slice(0, 6).map(albumCard)));
     return out;
   }
@@ -941,14 +1124,15 @@ function searchResults(q) {
   return out;
 }
 function remoteList(songs, opts = {}) {
-  const libIds = songs.map((s) => s.track_id).filter(Boolean);
+  const pids = songs.map((s) => (s.track_id || s.video_id ? previewOf(s, opts) : null));
+  const ids = pids.filter((x) => x != null);
   const rows = songs.map((s, i) => {
-    const unavailable = !s.video_id;
+    const unavailable = !s.video_id && !s.track_id, pid = pids[i];
     const action = s.track_id || s.queued ? statePill(s) : unavailable ? el('span', { class: 'state-pill', text: 'Unavailable' }) : null;
-    const dl = !action ? el('button', { class: 'btn ghost', type: 'button', onclick: (e) => { e.stopPropagation(); downloadSong({ ...s, album: s.album || opts.album, cover: s.cover || opts.cover }, e.currentTarget); } }, icon('download'), 'Get') : null;
-    const play = () => { if (s.track_id) Q.playList(libIds, libIds.indexOf(s.track_id), opts.label || 'Search', location.hash); else if (dl) dl.click(); };
-    return el('div', { class: `tr ${unavailable ? 'unavailable' : ''} ${Q.current && Q.current === s.track_id ? 'playing' : ''}`, onclick: (e) => { if (!e.target.closest('a,button')) play(); } },
-      el('div', { class: 'n' }, el('span', { class: 'idx', text: s.track_no || i + 1 }), s.track_id ? iconBtn('play', 'Play', play, 'hover-play') : el('span')),
+    const dl = !action ? iconBtn('download', 'Download', (e) => downloadSong({ ...s, album: s.album || opts.album, cover: s.cover || opts.cover }, e.currentTarget)) : null;
+    const play = () => { if (pid != null) Q.playList(ids, ids.indexOf(pid), opts.label || 'Search', location.hash); };
+    return el('div', { class: `tr ${unavailable ? 'unavailable' : ''} ${pid != null && Q.current === pid ? 'playing' : ''}`, onclick: (e) => { if (!e.target.closest('a,button')) play(); } },
+      el('div', { class: 'n' }, el('span', { class: 'idx', text: s.track_no || i + 1 }), pid != null ? iconBtn('play', 'Play', play, 'hover-play') : el('span')),
       el('div', { class: `t ${opts.noCover ? 'nocover' : ''}` }, opts.noCover ? null : remoteCover(s.cover),
         el('div', { class: 'tt' }, el('span', { class: 'title-text', text: s.title }), el('div', { class: 'sub' }, s.explicit ? el('span', { class: 'explicit', text: 'E' }) : null, el('span', { text: s.artist })))),
       el('div', { class: 'alb' }, opts.showAlbum && s.album ? (s.album_id ? el('a', { href: `#/remote-album/${s.album_id}`, text: s.album }) : s.album) : null),
@@ -979,7 +1163,7 @@ function viewRemoteAlbum(r) {
       el('div', { class: 'hero-text' }, el('span', { class: 'hero-kind', text: `${a.kind || 'Album'} · YouTube Music` }), el('h1', { text: a.title }),
         el('div', { class: 'hero-meta' }, el('b', { text: a.artist }), a.year ? el('span', { text: `· ${a.year}` }) : null, el('span', { text: `· ${plural(a.tracks.length, 'song')}, ${longDur(total)}` })))),
     el('div', { class: 'actions' },
-      have.length ? el('button', { class: 'play-big', type: 'button', 'aria-label': 'Play', onclick: () => Q.playList(have, 0, a.title, location.hash) }, icon('play')) : null,
+      avail.length ? el('button', { class: 'play-big', type: 'button', 'aria-label': 'Play', onclick: () => Q.playList(avail.map((t) => previewOf(t, { album: a.title, cover: a.cover })), 0, a.title, location.hash) }, icon('play')) : null,
       missing.length ? el('button', { class: 'btn accent', type: 'button', onclick: (e) => { e.currentTarget.disabled = true; downloadAlbum(a.browse_id, { newPlaylist: check.checked }).then(() => { missing.forEach((t) => { t.queued = true; }); rerender(); }); } },
         icon('download'), missing.length === avail.length ? 'Download album' : `Download ${plural(missing.length, 'missing song')}`) : el('span', { class: 'state-pill ok' }, icon('checkCircle'), have.length === avail.length ? 'All in your library' : 'Downloading'),
       missing.length ? el('label', { class: 'check' }, check, 'Also make it a playlist') : null),

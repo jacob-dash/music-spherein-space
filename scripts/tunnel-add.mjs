@@ -5,7 +5,8 @@
 //                                        other hostname before and after, restore the backup if any got worse
 //   node scripts/tunnel-add.mjs remove   take the rule and the DNS record (only if this script made it) out again
 //
-// Credentials: the same as sphere-auth's tunnel script (Nova's config.json or CLOUDFLARE_* variables).
+// Credentials: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_ZONE_ID, CLOUDFLARE_TUNNEL_ID, or a
+// Nova config.json named by NOVA_CONFIG (the same as sphere-auth's tunnel script).
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -14,7 +15,7 @@ const GATEWAY = 'http://127.0.0.1:8700';
 const COMMENT = 'sphere-music (Cloudflare Tunnel, via sphere-auth)';
 const DATA = path.join(process.env.LOCALAPPDATA || '.', 'sphere-music');
 const NOVA = process.env.NOVA_CONFIG || '';
-const nova = fs.existsSync(NOVA) ? JSON.parse(fs.readFileSync(NOVA, 'utf8').replace(/^\uFEFF/, '')) : {};
+const nova = NOVA && fs.existsSync(NOVA) ? JSON.parse(fs.readFileSync(NOVA, 'utf8').replace(/^\uFEFF/, '')) : {};
 const pick = (k) => process.env[k.toUpperCase()] || nova[k];
 const token = process.env.CLOUDFLARE_API_TOKEN || fs.readFileSync(nova.cloudflare_key_file, 'utf8').replace(/^\uFEFF/, '').trim();
 const ACC = pick('cloudflare_account_id'), ZONE = pick('cloudflare_zone_id'), TUN = pick('cloudflare_tunnel_id');

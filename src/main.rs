@@ -8,6 +8,7 @@
 mod db;
 mod deezer;
 mod download;
+mod net;
 mod spotify;
 mod ytm;
 
@@ -40,7 +41,7 @@ macro_rules! log {
 }
 
 static LOG: std::sync::OnceLock<Mutex<std::fs::File>> = std::sync::OnceLock::new();
-/// Appends to %LOCALAPPDATA%sphere-musicserver.log (there is no console in release builds).
+/// Appends to %LOCALAPPDATA%\sphere-music\server.log (there is no console in release builds).
 pub fn log_line(msg: &str) {
     let line = format!("{} {}
 ", stamp(), msg);
@@ -83,12 +84,17 @@ pub struct App {
     pub paths: Paths,
     pub notify: tokio::sync::Notify,
     pub ytdlp_version: RwLock<String>,
+    /// net.rs proxy every yt-dlp request goes through
+    pub proxy_port: u16,
 }
 
 impl App {
     pub fn ytdlp_base(&self) -> Vec<String> {
         let mut v = vec!["--ignore-config".to_string(), "--no-color".into(), "--cache-dir".into(),
-            self.paths.cache.join("yt-dlp").to_string_lossy().into_owned()];
+            self.paths.cache.join("yt-dlp").to_string_lossy().into_owned(),
+            // all of its traffic through the public-addresses-only proxy, native downloaders only
+            // (ffmpeg as a downloader would make its own connections)
+            "--proxy".into(), format!("http://127.0.0.1:{}", self.proxy_port), "--downloader".into(), "native".into()];
         if let Some(n) = &self.paths.node {
             v.push("--js-runtimes".into());
             v.push(format!("node:{}", n.display()));
@@ -136,9 +142,12 @@ async fn main() {
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
+        .dns_resolver(Arc::new(net::PublicDns))
+        .redirect(net::redirects())
         .build()
         .unwrap();
-    let app = Arc::new(App { db: Mutex::new(conn), http, paths, notify: tokio::sync::Notify::new(), ytdlp_version: RwLock::new(String::new()) });
+    let proxy_port = net::start_proxy().await.expect("starting the download proxy");
+    let app = Arc::new(App { db: Mutex::new(conn), http, paths, notify: tokio::sync::Notify::new(), ytdlp_version: RwLock::new(String::new()), proxy_port });
     log!("library {} | data {} | ffmpeg {} | node {:?}", app.paths.library.display(), app.paths.data.display(),
         app.paths.ffmpeg.display(), app.paths.node);
 
@@ -174,8 +183,9 @@ async fn main() {
         .layer(middleware::from_fn(guard))
         .with_state(app.clone());
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await.expect("port 8860 is taken");
-    log!("listening on http://127.0.0.1:{PORT}");
+    let port = std::env::var("SPHERE_MUSIC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("the port is taken");
+    log!("listening on http://127.0.0.1:{port}");
     axum::serve(listener, router).await.unwrap();
 }
 
@@ -189,13 +199,32 @@ fn auth_key() -> Option<Vec<u8>> {
     let f = std::env::var("SPHERE_AUTH_KEY_FILE").map(PathBuf::from).unwrap_or_else(|_| Path::new(&local).join("sphere-auth").join("shared.key"));
     let hex = std::fs::read_to_string(f).ok()?;
     let hex = hex.trim();
-    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect()
+    // An empty or short key file would make tokens forgeable: no key, nobody is signed in.
+    let key: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+    key.filter(|k| k.len() >= 16)
+}
+
+/// A clock in seconds is not unique enough for temp names; this is.
+pub fn seq() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    Some(headers.get(header::HOST)?.to_str().ok()?.split(':').next()?.to_lowercase())
+}
+fn loopback(host: &str) -> bool {
+    host == "127.0.0.1" || host == "localhost"
 }
 
 fn signed_in(headers: &HeaderMap) -> Option<Value> {
-    let host = headers.get(header::HOST)?.to_str().ok()?.split(':').next()?.to_lowercase();
-    if host == "127.0.0.1" || host == "localhost" {
-        return Some(json!({"login": "local"}));
+    let host = host_of(headers)?;
+    if loopback(&host) {
+        // "This PC" means a direct request. Anything relayed by Cloudflare, the gateway or another
+        // proxy carries one of these and is never trusted on the Host name alone.
+        let relayed = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "cf-ray", "via"]
+            .iter().any(|h| headers.contains_key(*h));
+        return (!relayed).then(|| json!({"login": "local"}));
     }
     if host != HOST {
         return None;
@@ -223,13 +252,20 @@ async fn guard(req: Request, next: Next) -> Response {
     if !open && signed_in(req.headers()).is_none() {
         return (StatusCode::UNAUTHORIZED, [(header::CACHE_CONTROL, "no-store")], "Sign in at https://auth.spherein.space").into_response();
     }
-    // Writes must come from this page (no cross-site form posts).
+    // Writes must come from this page (no cross-site form posts or fetches). The Origin has to be
+    // exactly the address the request was sent to; only tools on this PC (curl, scripts: loopback,
+    // no Origin) may leave it out.
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        if let Some(o) = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
-            let ok = o == format!("https://{HOST}") || o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost");
-            if !ok {
-                return (StatusCode::FORBIDDEN, "cross-site request").into_response();
-            }
+        let h = req.headers();
+        let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+        let local = host_of(h).map(|x| loopback(&x)).unwrap_or(false);
+        let same = match text("origin") {
+            Some(o) if local => text("host").map(|host| o == format!("http://{host}")).unwrap_or(false),
+            Some(o) => o == format!("https://{HOST}"),
+            None => local,
+        };
+        if !same || matches!(text("sec-fetch-site"), Some("cross-site" | "same-site")) {
+            return (StatusCode::FORBIDDEN, "cross-site request").into_response();
         }
     }
     let mut res = next.run(req).await;
@@ -237,9 +273,12 @@ async fn guard(req: Request, next: Next) -> Response {
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
+    h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
     h.insert(
         "content-security-policy",
-        HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob:; \
+        HeaderValue::from_static("default-src 'none'; script-src 'self'; frame-src https://www.youtube.com; style-src 'self'; connect-src 'self'; media-src 'self' blob:; \
             img-src 'self' data: blob: https://*.googleusercontent.com https://i.ytimg.com https://*.dzcdn.net; manifest-src 'self'; \
             base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     );
@@ -282,19 +321,23 @@ fn bad(msg: impl Into<String>) -> Response {
     err(StatusCode::BAD_REQUEST, msg)
 }
 fn ise(e: impl std::fmt::Display) -> Response {
-    err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    // The details (paths, SQL) go to the log, not to the browser.
+    log!("internal error: {e}");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong on the server (see server.log)")
 }
 fn ok(v: Value) -> R {
     Ok(Json(v).into_response())
 }
 
-async fn healthz(State(app): State<Arc<App>>) -> Response {
+async fn healthz(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let c = app.db.lock().unwrap();
     let tracks: i64 = c.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap_or(-1);
     let queued: i64 = c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", [], |r| r.get(0)).unwrap_or(-1);
     let v = app.ytdlp_version.read().unwrap().clone();
     let ok = tracks >= 0 && app.paths.ytdlp.exists();
-    (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(json!({"ok": ok, "tracks": tracks, "queue": queued, "yt_dlp": v}))).into_response()
+    // The path is open (health checks); the details are only for this PC and signed-in visitors.
+    let body = if signed_in(&headers).is_some() { json!({"ok": ok, "tracks": tracks, "queue": queued, "yt_dlp": v}) } else { json!({"ok": ok}) };
+    (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(body)).into_response()
 }
 
 async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> R {
@@ -304,8 +347,10 @@ async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> R {
     let active: i64 = c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", [], |r| r.get(0)).map_err(ise)?;
     let size: i64 = tracks.iter().map(|t| t.size).sum();
     let who = signed_in(&headers).unwrap_or(Value::Null);
+    // Where the files live on disk is only shown on this PC.
+    let path = (who["login"] == "local").then(|| app.paths.library.display().to_string());
     ok(json!({"tracks": tracks, "playlists": playlists, "active_jobs": active, "library_bytes": size,
-        "library_path": app.paths.library.display().to_string(), "user": who["login"], "yt_dlp": *app.ytdlp_version.read().unwrap()}))
+        "library_path": path, "user": who["login"], "yt_dlp": *app.ytdlp_version.read().unwrap()}))
 }
 
 #[derive(Deserialize)]
@@ -327,7 +372,7 @@ async fn track_patch(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Jso
     for (col, v) in [("title", &p.title), ("artist", &p.artist), ("album", &p.album), ("album_artist", &p.album_artist)] {
         if let Some(v) = v {
             if col == "title" && v.trim().is_empty() { return Err(bad("title can't be empty")); }
-            c.execute(&format!("UPDATE tracks SET {col}=?2 WHERE id=?1"), rusqlite::params![id, v.trim()]).map_err(ise)?;
+            c.execute(&format!("UPDATE tracks SET {col}=?2 WHERE id=?1"), rusqlite::params![id, v.trim().chars().take(300).collect::<String>()]).map_err(ise)?;
         }
     }
     if let Some(n) = p.track_no { c.execute("UPDATE tracks SET track_no=?2 WHERE id=?1", rusqlite::params![id, n]).map_err(ise)?; }
@@ -421,18 +466,36 @@ fn enqueue(app: &App, metas: &[Value]) -> Result<Vec<i64>, Response> {
 }
 
 /// One song (from search: video_id + names), or any link yt-dlp understands, or a Spotify link.
-async fn download_one(State(app): State<Arc<App>>, Json(mut b): Json<Value>) -> R {
+async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     if let Some(p) = b["playlist_id"].as_i64() {
         if !db::playlist_exists(&app.db.lock().unwrap(), p) { return Err(bad("no such playlist")); }
     }
-    if let Some(v) = b["video_id"].as_str() {
+    if let Some(v) = b["video_id"].as_str().map(String::from) {
         if v.len() != 11 || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Err(bad("bad video id")); }
-        b["kind"] = json!("song");
-        let ids = enqueue(&app, &[b])?;
+        // Only these fields reach the job (and from there file names, tags and the cover fetch).
+        let clip = |k: &str, max: usize| b[k].as_str().map(|s| s.trim().chars().take(max).collect::<String>()).filter(|s| !s.is_empty());
+        let mut m = json!({"kind": "song", "video_id": v, "playlist_id": b["playlist_id"].as_i64()});
+        for k in ["title", "artist", "album", "album_artist"] {
+            if let Some(x) = clip(k, 300) { m[k] = json!(x); }
+        }
+        if let Some(c) = clip("cover", 2000).filter(|c| c.starts_with("https://") && net::check_url(c).is_ok()) { m["cover"] = json!(c); }
+        if let Some(n) = b["track_no"].as_i64().filter(|n| (0..1000).contains(n)) { m["track_no"] = json!(n); }
+        if let Some(y) = b["year"].as_i64().filter(|y| (0..10000).contains(y)) { m["year"] = json!(y); }
+        if let Some(d) = b["duration"].as_f64().filter(|d| d.is_finite() && *d >= 0.0) { m["duration"] = json!(d); }
+        if b["now"].as_bool() == Some(true) { m["now"] = json!(true); }
+        // Played before it was downloaded: reuse a job already waiting for it, ahead of the rest.
+        if b["now"].as_bool() == Some(true) {
+            if let Some(id) = db::bump_song_job(&app.db.lock().unwrap(), &v).map_err(ise)? {
+                return ok(json!({"jobs": [id]}));
+            }
+        }
+        let ids = enqueue(&app, &[m])?;
         return ok(json!({"jobs": ids}));
     }
     let url = b["url"].as_str().unwrap_or("").trim().to_string();
-    if !(url.starts_with("https://") || url.starts_with("http://")) { return Err(bad("paste a link that starts with https://")); }
+    if url.len() > 2000 { return Err(bad("that link is too long")); }
+    // Links go to yt-dlp, which fetches whatever they name: public internet addresses only.
+    net::check_public(&url).await.map_err(bad)?;
     if let Some((kind, id)) = spotify::parse(&url) {
         let list = spotify::fetch(&app.http, &kind, &id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         let mut playlist = b["playlist_id"].as_i64();
@@ -448,7 +511,7 @@ async fn download_one(State(app): State<Arc<App>>, Json(mut b): Json<Value>) -> 
         let ids = enqueue(&app, &metas)?;
         return ok(json!({"jobs": ids, "playlist_id": playlist, "name": list.name}));
     }
-    let ids = enqueue(&app, &[json!({"kind": "url", "url": url, "playlist_id": b["playlist_id"], "new_playlist": b["new_playlist"]})])?;
+    let ids = enqueue(&app, &[json!({"kind": "url", "url": url, "playlist_id": b["playlist_id"].as_i64(), "new_playlist": b["new_playlist"].as_bool()})])?;
     ok(json!({"jobs": ids}))
 }
 
@@ -553,6 +616,7 @@ async fn playlist_move(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, J
 
 // --------------------------------------------------------------- uploads ----
 // Local files (FLAC, ALAC, WAV, MP3...) are kept byte-for-byte; only indexed.
+const MAX_FILE: u64 = 2 << 30;
 async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
     let mut added = Vec::new();
     let mut errors = Vec::new();
@@ -564,12 +628,19 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
             errors.push(format!("{name}: not an audio file"));
             continue;
         }
-        let dir = app.paths.tmp.join(format!("upload-{}-{}", db::now(), added.len() + errors.len()));
+        let dir = app.paths.tmp.join(format!("upload-{}-{}", db::now(), seq()));
         tokio::fs::create_dir_all(&dir).await.map_err(ise)?;
         let tmp = dir.join(format!("src.{ext}"));
         let mut f = tokio::fs::File::create(&tmp).await.map_err(ise)?;
         let mut hash = Sha256::new();
+        let mut size: u64 = 0;
         while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.to_string()))? {
+            size += chunk.len() as u64;
+            if size > MAX_FILE {
+                drop(f);
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return Err(bad(format!("{name}: larger than 2 GB")));
+            }
             hash.update(&chunk);
             f.write_all(&chunk).await.map_err(ise)?;
         }
@@ -666,10 +737,13 @@ async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q)
     let path = PathBuf::from(&t.path);
     if q.fmt.as_deref() == Some("aac") && !["aac", "mp3"].contains(&t.codec.as_str()) {
         let cached = app.paths.cache.join(format!("{id}.m4a"));
+        // Two conversions at a time; a second request for the same song waits for the first.
+        static TRANSCODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let _slot = if cached.exists() { None } else { TRANSCODES.acquire().await.ok() };
         if !cached.exists() {
-            let part = app.paths.cache.join(format!("{id}.{}.part.m4a", db::now()));
+            let part = app.paths.cache.join(format!("{id}.{}.part.m4a", seq()));
             let mut c = tokio::process::Command::new(&app.paths.ffmpeg);
-            c.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(&path)
+            c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&path)
                 .args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part).kill_on_drop(true);
             download::hide(&mut c);
             match c.output().await {

@@ -92,7 +92,9 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
     let (url, source_id) = if let Some(v) = s(&meta, "video_id") {
         (format!("https://music.youtube.com/watch?v={v}"), Some(format!("yt:{v}")))
     } else if let Some(u) = s(&meta, "url") {
-        let probe = ytdlp_json(app, &["--flat-playlist", "-J", &u]).await?;
+        // Checked again here: queued jobs also come from playlist pages, not only from the form.
+        crate::net::check_public(&u).await?;
+        let probe = ytdlp_json(app, &["--flat-playlist", "-J", "--", &u]).await?;
         if probe["_type"].as_str() == Some("playlist") {
             return expand(app, &meta, &probe, playlist);
         }
@@ -154,10 +156,10 @@ fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) ->
     let mut count = 0;
     for (i, e) in entries.iter().enumerate() {
         let url = s(e, "url").or_else(|| s(e, "webpage_url"));
-        let Some(url) = url else { continue };
+        let Some(url) = url.filter(|u| crate::net::check_url(u).is_ok()) else { continue };
         let mut m = json!({"kind": "url", "url": url, "title": s(e, "title"), "playlist_id": playlist});
         if e["ie_key"].as_str().map(|k| k.starts_with("Youtube")).unwrap_or(false) {
-            if let Some(v) = s(e, "id") {
+            if let Some(v) = s(e, "id").filter(|v| v.len() == 11 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
                 m = json!({"kind": "song", "video_id": v, "title": s(e, "title"), "playlist_id": playlist});
                 if let Some(a) = &album {
                     m["album"] = json!(a);
@@ -203,8 +205,9 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
     cmd.args(app.ytdlp_base())
         .args(["-f", "bestaudio[acodec=opus]/bestaudio[acodec=flac]/bestaudio/best", "--no-playlist", "--write-info-json",
             "--no-mtime", "--newline", "--progress", "--progress-template", "download:PROGRESS %(progress._percent_str)s",
-            "--print", "after_move:FILE %(filepath)s", "--no-simulate", "--extractor-retries", "3", "-o"])
+            "--print", "after_move:FILE %(filepath)s", "--no-simulate", "--extractor-retries", "3", "--max-filesize", "2G", "-o"])
         .arg(tmp.join("src.%(ext)s"))
+        .arg("--") // whatever follows is a link, never an option
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -305,7 +308,7 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
     if let Some(t) = track_no { tags.push(("track".into(), t.to_string())); }
     if let Some(y) = year { tags.push(("date".into(), y.to_string())); }
     let mut ff = Command::new(&app.paths.ffmpeg);
-    ff.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(&src).args(["-map", "0:a:0", "-c", "copy", "-map_metadata", "-1"]);
+    ff.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&src).args(["-map", "0:a:0", "-c", "copy", "-map_metadata", "-1"]);
     for (k, v) in &tags {
         if !v.is_empty() { ff.arg("-metadata").arg(format!("{k}={v}")); }
     }
@@ -400,12 +403,21 @@ pub struct Probe {
 
 pub async fn ffprobe(app: &App, f: &Path) -> Result<Probe, String> {
     let mut c = Command::new(&app.paths.ffprobe);
-    c.args(["-v", "error", "-show_entries", "format=duration,bit_rate:format_tags:stream=codec_type,codec_name,sample_rate,bit_rate:stream_tags:stream_disposition=attached_pic", "-of", "json"])
+    // The file is untrusted (an upload, or whatever a link served). ffprobe may read this one
+    // file and nothing over the network, and only real audio containers are accepted: playlist
+    // formats (HLS, concat, SDP...) make ffmpeg open other files and addresses they name.
+    c.args(["-protocol_whitelist", "file", "-v", "error", "-show_entries", "format=format_name,duration,bit_rate:format_tags:stream=codec_type,codec_name,sample_rate,bit_rate:stream_tags:stream_disposition=attached_pic", "-of", "json"])
         .arg(f)
         .kill_on_drop(true);
     hide(&mut c);
     let out = c.output().await.map_err(|e| format!("ffprobe: {e}"))?;
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "ffprobe could not read the file".to_string())?;
+    const CONTAINERS: &[&str] = &["flac", "mp3", "mov", "mp4", "m4a", "ogg", "wav", "w64", "aac", "aiff", "wv", "ape", "matroska", "webm",
+        "mpegts", "flv", "asf", "caf", "ac3", "eac3"];
+    let format = v["format"]["format_name"].as_str().unwrap_or("");
+    if !format.split(',').any(|f| CONTAINERS.contains(&f)) {
+        return Err(if format.is_empty() { "ffprobe could not read the file".into() } else { format!("not an audio file ({format})") });
+    }
     let streams = v["streams"].as_array().cloned().unwrap_or_default();
     let a = streams.iter().find(|s| s["codec_type"] == "audio").ok_or("no audio stream in the file")?;
     let has_picture = streams.iter().any(|s| s["codec_type"] == "video");
@@ -430,7 +442,7 @@ pub async fn ffprobe(app: &App, f: &Path) -> Result<Probe, String> {
 
 pub async fn loudness(app: &App, f: &Path) -> Option<f64> {
     let mut c = Command::new(&app.paths.ffmpeg);
-    c.args(["-nostdin", "-hide_banner", "-nostats", "-i"]).arg(f).args(["-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]).kill_on_drop(true);
+    c.args(["-nostdin", "-hide_banner", "-nostats", "-protocol_whitelist", "file", "-i"]).arg(f).args(["-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]).kill_on_drop(true);
     hide(&mut c);
     let out = tokio::time::timeout(Duration::from_secs(120), c.output()).await.ok()?.ok()?;
     let err = String::from_utf8_lossy(&out.stderr);
@@ -441,9 +453,23 @@ pub async fn loudness(app: &App, f: &Path) -> Option<f64> {
 
 /// Saves a cover as a square JPEG (YouTube video thumbnails are 16:9 with bars).
 pub async fn save_cover(app: &App, url: &str, dest: &Path, tmp: &Path) -> bool {
-    let Ok(r) = app.http.get(url).timeout(Duration::from_secs(30)).send().await else { return false };
+    // The URL can come from the visitor or from a page yt-dlp read: public addresses only (the
+    // client also refuses private addresses on lookup and on redirects), at most 20 MB, and it
+    // has to be an image before ffmpeg sees it.
+    if crate::net::check_url(url).is_err() { return false; }
+    let Ok(mut r) = app.http.get(url).timeout(Duration::from_secs(30)).send().await else { return false };
     if !r.status().is_success() { return false; }
-    let Ok(bytes) = r.bytes().await else { return false };
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match r.chunk().await {
+            Ok(Some(c)) if bytes.len() + c.len() <= 20 << 20 => bytes.extend_from_slice(&c),
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    let image = bytes.starts_with(&[0xff, 0xd8, 0xff]) || bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"GIF8")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()));
+    if !image { return false; }
     let raw = tmp.join("cover.src");
     if tokio::fs::write(&raw, &bytes).await.is_err() { return false; }
     encode_cover(app, &raw, dest).await
@@ -451,7 +477,7 @@ pub async fn save_cover(app: &App, url: &str, dest: &Path, tmp: &Path) -> bool {
 
 pub async fn encode_cover(app: &App, src: &Path, dest: &Path) -> bool {
     let mut c = Command::new(&app.paths.ffmpeg);
-    c.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(src)
+    c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(src)
         .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale='min(1200,iw)':-2:flags=lanczos", "-q:v", "2", "-update", "1"])
         .arg(dest)
         .kill_on_drop(true);
