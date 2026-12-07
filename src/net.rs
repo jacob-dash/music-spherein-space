@@ -66,6 +66,21 @@ pub fn check_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(u)
 }
 
+/// The sites a pasted link may name (for everyone, owner included): the music sites this app is
+/// for. Anything else would make yt-dlp fetch an arbitrary page from this PC's address.
+const SOURCES: &[&str] = &["youtube.com", "youtu.be", "soundcloud.com", "bandcamp.com", "spotify.com", "deezer.com"];
+
+/// A link to one of SOURCES (the host itself or a subdomain), over https or http.
+pub fn check_source(raw: &str) -> Result<(), String> {
+    let u = check_url(raw)?;
+    let host = u.host_str().unwrap_or_default().trim_end_matches('.').to_lowercase();
+    if SOURCES.iter().any(|s| host == *s || host.ends_with(&format!(".{s}"))) {
+        Ok(())
+    } else {
+        Err("only YouTube, YouTube Music, SoundCloud, Bandcamp, Spotify and Deezer links can be downloaded".into())
+    }
+}
+
 /// `check_url`, and every address the host name resolves to is public. Used before a link goes
 /// to yt-dlp, which does its own name lookups.
 pub async fn check_public(raw: &str) -> Result<reqwest::Url, String> {
@@ -275,6 +290,19 @@ mod tests {
             let mut out = String::new();
             s.read_to_string(&mut out).await.unwrap();
             assert!(out.starts_with("HTTP/1.1 403"), "{req:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn only_music_sites_are_sources() {
+        for u in ["https://music.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/playlist?list=PL1", "https://youtu.be/dQw4w9WgXcQ",
+            "https://soundcloud.com/a/b", "https://on.soundcloud.com/x", "https://artist.bandcamp.com/album/y", "https://open.spotify.com/playlist/abc",
+            "https://www.deezer.com/track/1", "https://YOUTUBE.com./watch?v=x"] {
+            assert!(check_source(u).is_ok(), "{u} should pass");
+        }
+        for u in ["https://example.com/a.mp3", "https://evilyoutube.com/x", "https://youtube.com.evil.net/x", "http://93.184.216.34/",
+            "https://evil.com/?open.spotify.com/playlist/x", "https://user@youtube.com/", "file:///C:/x", "http://127.0.0.1:8700/"] {
+            assert!(check_source(u).is_err(), "{u} should be refused");
         }
     }
 

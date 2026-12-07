@@ -15,8 +15,9 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-hmac = "0.12"
 sha2 = "0.10"
+# Ed25519 for the gateway's v2 X-Sphere-Auth (already built for rustls; no new native code).
+ring = "0.17"
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false }
 mime = "0.3"

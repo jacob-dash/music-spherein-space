@@ -32,10 +32,37 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY, meta TEXT NOT NULL, status TEXT NOT NULL,
             progress REAL NOT NULL DEFAULT 0, error TEXT, track_id INTEGER,
-            created_at INTEGER NOT NULL, finished_at INTEGER);
-        UPDATE jobs SET status='queued', progress=0 WHERE status='running';",
+            created_at INTEGER NOT NULL, finished_at INTEGER);",
     )?;
+    // v2: how many times each job has been started, so one that keeps taking the server down
+    // (a crash mid-job, with panic = "abort") is not started again forever.
+    let has_attempts = c.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='attempts'")?.exists([])?;
+    if !has_attempts {
+        c.execute_batch("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    requeue_interrupted(&c)?;
     Ok(c)
+}
+
+/// A job may be started this many times; one still "running" after that many starts is the
+/// reason the server keeps stopping.
+pub const MAX_ATTEMPTS: i64 = 3;
+/// Jobs waiting or running at once, at most.
+pub const MAX_QUEUED: i64 = 200;
+
+/// At start: jobs left "running" by the last run go back in the queue, unless they have already
+/// been started MAX_ATTEMPTS times.
+pub fn requeue_interrupted(c: &Connection) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE jobs SET status='failed', finished_at=?2, error=?3 WHERE status='running' AND attempts>=?1",
+        params![MAX_ATTEMPTS, now(), format!("stopped the server {MAX_ATTEMPTS} times; not started again (Try again to retry)")],
+    )?;
+    c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'", [])?;
+    Ok(())
+}
+
+pub fn active_jobs(c: &Connection) -> rusqlite::Result<i64> {
+    c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", [], |r| r.get(0))
 }
 
 pub fn now() -> i64 {
@@ -229,6 +256,36 @@ pub fn bump_song_job(c: &Connection, video_id: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_that_keeps_crashing_the_server_is_given_up() {
+        let dir = std::env::temp_dir().join(format!("sphere-music-db-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("music.db");
+        let _ = std::fs::remove_file(&f);
+        let id = {
+            let c = open(&f).unwrap();
+            add_job(&c, &json!({"kind": "song", "video_id": "dQw4w9WgXcQ"})).unwrap()
+        };
+        // started, then the server dies while it runs: back in the queue, until the third time
+        for start in 1..=MAX_ATTEMPTS {
+            let c = open(&f).unwrap();
+            let status: String = c.query_row("SELECT status FROM jobs WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            assert_eq!(status, "queued", "after {} starts", start - 1);
+            assert_eq!(claim_job(&c).unwrap().unwrap().0, id);
+        }
+        let c = open(&f).unwrap();
+        let (status, error): (String, String) = c.query_row("SELECT status, error FROM jobs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "failed");
+        assert!(error.contains("stopped the server"));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Takes the next queued job (songs being listened to first, then oldest) and marks it running.
 pub fn claim_job(c: &Connection) -> rusqlite::Result<Option<(i64, Value)>> {
     let j: Option<(i64, String)> = c
@@ -236,7 +293,7 @@ pub fn claim_job(c: &Connection) -> rusqlite::Result<Option<(i64, Value)>> {
         .optional()?;
     Ok(match j {
         Some((id, meta)) => {
-            c.execute("UPDATE jobs SET status='running', progress=0, error=NULL WHERE id=?1", [id])?;
+            c.execute("UPDATE jobs SET status='running', progress=0, error=NULL, attempts=attempts+1 WHERE id=?1", [id])?;
             Some((id, serde_json::from_str(&meta).unwrap_or(Value::Null)))
         }
         None => None,

@@ -13,15 +13,13 @@ mod spotify;
 mod ytm;
 
 use axum::{
-
-    extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Query, Request, State},
+    extract::{DefaultBodyLimit, Extension, Multipart, Path as UrlPath, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
-use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -92,6 +90,8 @@ impl App {
     pub fn ytdlp_base(&self) -> Vec<String> {
         let mut v = vec!["--ignore-config".to_string(), "--no-color".into(), "--cache-dir".into(),
             self.paths.cache.join("yt-dlp").to_string_lossy().into_owned(),
+            // never the generic extractor (it would fetch whatever page a link names)
+            "--use-extractors".into(), "default,-generic".into(),
             // all of its traffic through the public-addresses-only proxy, native downloaders only
             // (ffmpeg as a downloader would make its own connections)
             "--proxy".into(), format!("http://127.0.0.1:{}", self.proxy_port), "--downloader".into(), "native".into()];
@@ -110,6 +110,88 @@ fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+/// ffmpeg/ffprobe from PATH, but never Chocolatey's shim: the shim starts the real exe as a
+/// child, so killing the shim on a timeout would leave the real ffmpeg running. The real one
+/// lives under <choco>\lib\<package>\tools\...\bin.
+fn real_tool(name: &str) -> PathBuf {
+    let exe = format!("{name}.exe");
+    let found = which(&exe).or_else(|| which(name));
+    if let Some(p) = &found {
+        let shim_dir = p.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")));
+        let choco = shim_dir.and_then(Path::parent).filter(|r| r.join("lib").is_dir() && r.join("choco.exe").is_file());
+        if let Some(root) = choco {
+            let mut hits: Vec<PathBuf> = Vec::new();
+            for pkg in std::fs::read_dir(root.join("lib")).into_iter().flatten().flatten() {
+                let tools = pkg.path().join("tools");
+                for cand in [tools.join("bin").join(&exe), tools.join(&exe)] { if cand.is_file() { hits.push(cand); } }
+                for sub in std::fs::read_dir(&tools).into_iter().flatten().flatten() {
+                    let cand = sub.path().join("bin").join(&exe);
+                    if cand.is_file() { hits.push(cand); }
+                }
+            }
+            // prefer the package named after the tool (ffmpeg for both ffmpeg and ffprobe)
+            hits.sort_by_key(|h| !h.to_string_lossy().to_lowercase().contains("\\lib\\ffmpeg"));
+            if let Some(h) = hits.into_iter().next() { return h; }
+        }
+    }
+    found.unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Never let a download, upload or cache fill the disk.
+pub const MIN_FREE: u64 = 5 << 30;
+#[cfg(windows)]
+pub fn free_bytes(p: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut avail = 0u64;
+    // SAFETY: a NUL-terminated wide string and a valid out pointer; the other two may be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(avail)
+}
+#[cfg(not(windows))]
+pub fn free_bytes(_: &Path) -> Option<u64> { None }
+
+pub fn disk_ok(app: &App) -> Result<(), String> {
+    for p in [&app.paths.library, &app.paths.data] {
+        if free_bytes(p).is_some_and(|f| f < MIN_FREE) {
+            return Err("the disk has less than 5 GB free; make room first".into());
+        }
+    }
+    Ok(())
+}
+
+/// Error text that leaves this PC (job errors in /api/jobs) without its folder names.
+pub fn scrub(app: &App, text: &str) -> String {
+    let mut out = text.to_string();
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+    let prefixes = [(app.paths.data.to_string_lossy().into_owned(), "<data>"), (app.paths.library.to_string_lossy().into_owned(), "<library>"),
+        (profile, "~")];
+    for (p, with) in prefixes {
+        if p.len() < 3 { continue; }
+        for variant in [p.clone(), p.replace('\\', "/"), p.replace('\\', "\\\\")] {
+            out = replace_ignore_case(&out, &variant, with);
+        }
+    }
+    out
+}
+fn replace_ignore_case(s: &str, pat: &str, with: &str) -> String {
+    // ASCII lowercasing keeps byte offsets, so indices found in the copy are valid in `s`.
+    let (ls, lp) = (s.to_ascii_lowercase(), pat.to_ascii_lowercase());
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(at) = ls[i..].find(&lp) {
+        out.push_str(&s[i..i + at]);
+        out.push_str(with);
+        i += at + lp.len();
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
@@ -117,13 +199,12 @@ async fn main() {
     let library = std::env::var("MUSIC_LIBRARY").map(PathBuf::from).unwrap_or_else(|_| {
         Path::new(&std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("Music").join("Sphere Music")
     });
-    let exe = |n: &str| which(&format!("{n}.exe")).or_else(|| which(n)).unwrap_or_else(|| PathBuf::from(n));
     let paths = Paths {
         tmp: data.join("tmp"),
         cache: data.join("cache"),
         ytdlp: data.join("bin").join("yt-dlp.exe"),
-        ffmpeg: exe("ffmpeg"),
-        ffprobe: exe("ffprobe"),
+        ffmpeg: real_tool("ffmpeg"),
+        ffprobe: real_tool("ffprobe"),
         node: which("node.exe").or_else(|| which("node")),
         library,
         data,
@@ -135,8 +216,10 @@ async fn main() {
         let _ = LOG.set(Mutex::new(f));
     }
     std::panic::set_hook(Box::new(|p| log_line(&format!("panic: {p}"))));
+    let _ = LOCAL_TOKEN.set(local_token(&paths.data));
     let _ = std::fs::remove_dir_all(&paths.tmp);
     let _ = std::fs::create_dir_all(&paths.tmp);
+    trim_cache(&paths.cache, CACHE_MAX);
     let conn = db::open(&paths.data.join("music.db")).expect("opening music.db");
     let http = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -148,8 +231,8 @@ async fn main() {
         .unwrap();
     let proxy_port = net::start_proxy().await.expect("starting the download proxy");
     let app = Arc::new(App { db: Mutex::new(conn), http, paths, notify: tokio::sync::Notify::new(), ytdlp_version: RwLock::new(String::new()), proxy_port });
-    log!("library {} | data {} | ffmpeg {} | node {:?}", app.paths.library.display(), app.paths.data.display(),
-        app.paths.ffmpeg.display(), app.paths.node);
+    log!("library {} | data {} | ffmpeg {} | ffprobe {} | node {:?}", app.paths.library.display(), app.paths.data.display(),
+        app.paths.ffmpeg.display(), app.paths.ffprobe.display(), app.paths.node);
 
     tokio::spawn(keep_ytdlp_current(app.clone()));
     download::spawn_workers(app.clone());
@@ -190,18 +273,92 @@ async fn main() {
 }
 
 // ------------------------------------------------------------------ auth ----
-// The gateway signs every request of a signed-in visitor (X-Sphere-Auth: HMAC-SHA256 with
-// %LOCALAPPDATA%\sphere-auth\shared.key, 60 s, names this host). Loopback Host = this PC.
+// The gateway signs every request of a signed-in visitor: X-Sphere-Auth v2, an Ed25519
+// signature checked with the gateway's public key (%LOCALAPPDATA%\sphere-auth\signing.pub),
+// 60 s, naming music.spherein.space. v1 (the shared HMAC key) is not accepted.
+// Guest links carry amr ["guest"]: they may listen and like songs, nothing else.
+// Loopback Host = this PC; its writes also need the token in <data>\local-token.txt.
 const OPEN: &[&str] = &["/healthz", "/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico"];
 
-fn auth_key() -> Option<Vec<u8>> {
-    let local = std::env::var("LOCALAPPDATA").ok()?;
-    let f = std::env::var("SPHERE_AUTH_KEY_FILE").map(PathBuf::from).unwrap_or_else(|_| Path::new(&local).join("sphere-auth").join("shared.key"));
-    let hex = std::fs::read_to_string(f).ok()?;
-    let hex = hex.trim();
-    // An empty or short key file would make tokens forgeable: no key, nobody is signed in.
-    let key: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
-    key.filter(|k| k.len() >= 16)
+/// Who a request is from, as the guard decided. Every route behind the guard can rely on it.
+#[derive(Clone, Debug)]
+pub struct Who {
+    pub login: String,
+    pub guest: bool,
+    pub local: bool,
+}
+
+const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+
+/// The raw 32-byte key from a PEM `PUBLIC KEY` (SubjectPublicKeyInfo for Ed25519).
+fn parse_public_pem(pem: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).map(str::trim).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    (der.len() == 44 && der[..12] == ED25519_SPKI_PREFIX).then(|| der[12..].to_vec())
+}
+
+/// The gateway's public key. It makes a new pair on every start and rewrites signing.pub, so
+/// the file is read again whenever its modification time changes.
+fn public_key() -> Option<Vec<u8>> {
+    static CACHE: Mutex<Option<(std::time::SystemTime, Vec<u8>)>> = Mutex::new(None);
+    let f = std::env::var_os("SPHERE_AUTH_PUBLIC_KEY_FILE").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("sphere-auth").join("signing.pub")
+    });
+    let mtime = std::fs::metadata(&f).ok()?.modified().ok()?;
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((m, k)) = cache.as_ref() {
+        if *m == mtime { return Some(k.clone()); }
+    }
+    let key = parse_public_pem(&std::fs::read_to_string(&f).ok()?)?;
+    *cache = Some((mtime, key.clone()));
+    Some(key)
+}
+
+/// The verified payload of a v2 assertion for `host`, or None: Ed25519 over "v2.<body>", the
+/// payload's host exactly `host` (pinned, never taken from the request), current, with an amr list.
+pub fn verify_v2(public: &[u8], token: &str, host: &str, now: f64) -> Option<Value> {
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok();
+    let mut it = token.split('.');
+    let (v, body, sig) = (it.next()?, it.next()?, it.next()?);
+    if v != "v2" || body.is_empty() || sig.is_empty() || it.next().is_some() {
+        return None;
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(format!("v2.{body}").as_bytes(), &b64(sig)?).ok()?;
+    let p: Value = serde_json::from_slice(&b64(body)?).ok()?;
+    let current = p["exp"].as_f64()? >= now && p["iat"].as_f64()? <= now + 30.0;
+    (p["host"].as_str() == Some(host) && current && p["amr"].is_array()).then_some(p)
+}
+
+static LOCAL_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The secret local tools send (X-Music-Token) to write over loopback; made once, kept in the data folder.
+fn local_token(data: &Path) -> String {
+    let f = data.join("local-token.txt");
+    if let Ok(s) = std::fs::read_to_string(&f) {
+        let s = s.trim().to_string();
+        if s.len() >= 32 && s.chars().all(|c| c.is_ascii_hexdigit()) { return s; }
+    }
+    let mut b = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("no system randomness");
+    let s: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    if let Err(e) = std::fs::write(&f, &s) { log!("could not write local-token.txt: {e}"); }
+    s
+}
+fn local_token_ok(headers: &HeaderMap) -> bool {
+    let (Some(want), Some(got)) = (LOCAL_TOKEN.get(), headers.get("x-music-token").and_then(|v| v.to_str().ok())) else { return false };
+    want.len() == got.len() && want.bytes().zip(got.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+/// What a guest may change: a play count and a like (PATCH with `liked` only, checked in track_patch).
+fn guest_may(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let track = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match (method, parts.as_slice()) {
+        (&Method::POST, ["api", "tracks", id, "play"]) => track(id),
+        (&Method::PATCH, ["api", "tracks", id]) => track(id),
+        _ => false,
+    }
 }
 
 /// A clock in seconds is not unique enough for temp names; this is.
@@ -217,56 +374,66 @@ fn loopback(host: &str) -> bool {
     host == "127.0.0.1" || host == "localhost"
 }
 
-fn signed_in(headers: &HeaderMap) -> Option<Value> {
+fn signed_in(headers: &HeaderMap) -> Option<Who> {
     let host = host_of(headers)?;
     if loopback(&host) {
         // "This PC" means a direct request. Anything relayed by Cloudflare, the gateway or another
         // proxy carries one of these and is never trusted on the Host name alone.
         let relayed = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "cf-ray", "via"]
             .iter().any(|h| headers.contains_key(*h));
-        return (!relayed).then(|| json!({"login": "local"}));
+        return (!relayed).then(|| Who { login: "local".into(), guest: false, local: true });
     }
     if host != HOST {
         return None;
     }
     let token = headers.get("x-sphere-auth")?.to_str().ok()?;
-    let mut it = token.split('.');
-    let (v, body, mac) = (it.next()?, it.next()?, it.next()?);
-    if v != "v1" {
-        return None;
-    }
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let got = b64.decode(mac.trim_end_matches('=')).ok()?;
-    let mut m = Hmac::<Sha256>::new_from_slice(&auth_key()?).ok()?;
-    m.update(format!("v1.{body}").as_bytes());
-    m.verify_slice(&got).ok()?;
-    let p: Value = serde_json::from_slice(&b64.decode(body.trim_end_matches('=')).ok()?).ok()?;
-    let now = db::now() as f64;
-    (p["host"].as_str() == Some(&host) && p["exp"].as_f64()? >= now && p["iat"].as_f64()? <= now + 30.0).then_some(p)
+    let p = verify_v2(&public_key()?, token, HOST, db::now() as f64)?;
+    let login = p["login"].as_str().unwrap_or_default().to_string();
+    let guest = login == "guest" || p["amr"].as_array().is_some_and(|a| a.iter().any(|m| m.as_str() == Some("guest")));
+    Some(Who { login, guest, local: false })
 }
 
-async fn guard(req: Request, next: Next) -> Response {
+fn forbidden(msg: &str) -> Response {
+    (StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], Json(json!({"error": msg}))).into_response()
+}
+
+async fn guard(mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let open = OPEN.contains(&path.as_str());
-    if !open && signed_in(req.headers()).is_none() {
+    let who = signed_in(req.headers());
+    if !open && who.is_none() {
         return (StatusCode::UNAUTHORIZED, [(header::CACHE_CONTROL, "no-store")], "Sign in at https://auth.spherein.space").into_response();
     }
-    // Writes must come from this page (no cross-site form posts or fetches). The Origin has to be
-    // exactly the address the request was sent to; only tools on this PC (curl, scripts: loopback,
-    // no Origin) may leave it out.
+    let h = req.headers();
+    let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+    let cross = matches!(text("sec-fetch-site"), Some("cross-site" | "same-site"));
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        let h = req.headers();
-        let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+        // Writes must come from this page (no cross-site form posts or fetches). The Origin has to be
+        // exactly the address the request was sent to; only tools on this PC (curl, scripts: loopback,
+        // no Origin) may leave it out, and they must send the local token.
         let local = host_of(h).map(|x| loopback(&x)).unwrap_or(false);
         let same = match text("origin") {
             Some(o) if local => text("host").map(|host| o == format!("http://{host}")).unwrap_or(false),
             Some(o) => o == format!("https://{HOST}"),
             None => local,
         };
-        if !same || matches!(text("sec-fetch-site"), Some("cross-site" | "same-site")) {
+        if !same || cross {
             return (StatusCode::FORBIDDEN, "cross-site request").into_response();
         }
+        if let Some(w) = &who {
+            if w.local && !local_token_ok(h) {
+                return forbidden("local writes need the X-Music-Token header (the token is in local-token.txt in the data folder)");
+            }
+            if w.guest && !guest_may(req.method(), &path) {
+                return forbidden("guest links can listen and like songs, nothing else");
+            }
+        }
+    } else if cross && (path.starts_with("/stream/") || path.starts_with("/cover/")) {
+        // Another site embedding a stream (or making the server transcode one) with your sign-in.
+        return forbidden("cross-site request");
+    }
+    if let Some(w) = who {
+        req.extensions_mut().insert(w);
     }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
@@ -346,11 +513,12 @@ async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> R {
     let playlists = db::playlists(&c).map_err(ise)?;
     let active: i64 = c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", [], |r| r.get(0)).map_err(ise)?;
     let size: i64 = tracks.iter().map(|t| t.size).sum();
-    let who = signed_in(&headers).unwrap_or(Value::Null);
+    let who = signed_in(&headers);
     // Where the files live on disk is only shown on this PC.
-    let path = (who["login"] == "local").then(|| app.paths.library.display().to_string());
+    let path = who.as_ref().filter(|w| w.local).map(|_| app.paths.library.display().to_string());
     ok(json!({"tracks": tracks, "playlists": playlists, "active_jobs": active, "library_bytes": size,
-        "library_path": path, "user": who["login"], "yt_dlp": *app.ytdlp_version.read().unwrap()}))
+        "library_path": path, "user": who.as_ref().map(|w| w.login.clone()), "guest": who.as_ref().map(|w| w.guest).unwrap_or(true),
+        "yt_dlp": *app.ytdlp_version.read().unwrap()}))
 }
 
 #[derive(Deserialize)]
@@ -363,7 +531,11 @@ struct TrackPatch {
     track_no: Option<i64>,
     year: Option<i64>,
 }
-async fn track_patch(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Json(p): Json<TrackPatch>) -> R {
+async fn track_patch(State(app): State<Arc<App>>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<i64>, Json(p): Json<TrackPatch>) -> R {
+    let edits = p.title.is_some() || p.artist.is_some() || p.album.is_some() || p.album_artist.is_some() || p.track_no.is_some() || p.year.is_some();
+    if who.guest && edits {
+        return Err(err(StatusCode::FORBIDDEN, "guest links can listen and like songs, nothing else"));
+    }
     let c = app.db.lock().unwrap();
     db::track(&c, id).map_err(ise)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such track"))?;
     if let Some(l) = p.liked {
@@ -457,7 +629,20 @@ async fn album(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> R {
     ok(v)
 }
 
+/// Room left in the download queue, or the answer to give when there is none (or no disk space).
+fn queue_room(app: &App, wanted: usize) -> Result<i64, Response> {
+    disk_ok(app).map_err(|e| err(StatusCode::INSUFFICIENT_STORAGE, e))?;
+    let active = db::active_jobs(&app.db.lock().unwrap()).map_err(ise)?;
+    let room = db::MAX_QUEUED - active;
+    if (wanted as i64) > room {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS,
+            format!("the download queue holds {} songs at most and has room for {}; wait for it to empty", db::MAX_QUEUED, room.max(0))));
+    }
+    Ok(room)
+}
+
 fn enqueue(app: &App, metas: &[Value]) -> Result<Vec<i64>, Response> {
+    queue_room(app, metas.len())?;
     let c = app.db.lock().unwrap();
     let ids = metas.iter().map(|m| db::add_job(&c, m)).collect::<Result<Vec<_>, _>>().map_err(ise)?;
     drop(c);
@@ -494,10 +679,13 @@ async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     }
     let url = b["url"].as_str().unwrap_or("").trim().to_string();
     if url.len() > 2000 { return Err(bad("that link is too long")); }
-    // Links go to yt-dlp, which fetches whatever they name: public internet addresses only.
+    // Links go to yt-dlp: only the music sites this app is for, on public internet addresses.
+    net::check_source(&url).map_err(bad)?;
     net::check_public(&url).await.map_err(bad)?;
+    queue_room(&app, 1)?;
     if let Some((kind, id)) = spotify::parse(&url) {
         let list = spotify::fetch(&app.http, &kind, &id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        queue_room(&app, list.tracks.len())?;
         let mut playlist = b["playlist_id"].as_i64();
         if playlist.is_none() && b["new_playlist"].as_bool() == Some(true) && list.kind != "track" {
             playlist = Some(db::create_playlist(&app.db.lock().unwrap(), &list.name).map_err(ise)?);
@@ -518,6 +706,8 @@ async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
 async fn download_album(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     let id = b["browse_id"].as_str().ok_or_else(|| bad("browse_id missing"))?;
     let a = ytm::album(&app.http, id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let wanted = b["video_ids"].as_array().map(|v| v.len()).unwrap_or(a.tracks.len()).min(a.tracks.len());
+    queue_room(&app, wanted)?;
     let mut playlist = b["playlist_id"].as_i64();
     if playlist.is_none() && b["new_playlist"].as_bool() == Some(true) {
         playlist = Some(db::create_playlist(&app.db.lock().unwrap(), &a.title).map_err(ise)?);
@@ -541,7 +731,8 @@ async fn jobs_clear(State(app): State<Arc<App>>) -> R {
     ok(json!({"ok": true}))
 }
 async fn job_retry(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
-    app.db.lock().unwrap().execute("UPDATE jobs SET status='queued', progress=0, error=NULL, finished_at=NULL WHERE id=?1 AND status='failed'", [id]).map_err(ise)?;
+    queue_room(&app, 1)?;
+    app.db.lock().unwrap().execute("UPDATE jobs SET status='queued', progress=0, error=NULL, finished_at=NULL, attempts=0 WHERE id=?1 AND status='failed'", [id]).map_err(ise)?;
     app.notify.notify_waiters();
     ok(json!({"ok": true}))
 }
@@ -621,6 +812,8 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
     let mut added = Vec::new();
     let mut errors = Vec::new();
     let playlist: Option<i64> = None;
+    let full = |e: String| err(StatusCode::INSUFFICIENT_STORAGE, e);
+    disk_ok(&app).map_err(full)?;
     while let Some(mut field) = mp.next_field().await.map_err(|e| bad(e.to_string()))? {
         let name = field.file_name().unwrap_or("upload").to_string();
         let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
@@ -628,18 +821,23 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
             errors.push(format!("{name}: not an audio file"));
             continue;
         }
-        let dir = app.paths.tmp.join(format!("upload-{}-{}", db::now(), seq()));
-        tokio::fs::create_dir_all(&dir).await.map_err(ise)?;
-        let tmp = dir.join(format!("src.{ext}"));
+        // Removed on every way out of this loop: errors, early returns, and a visitor who goes
+        // away mid-upload (the handler is dropped). Declared before the file so it drops after it.
+        let dir = download::TempDir(app.paths.tmp.join(format!("upload-{}-{}", db::now(), seq())));
+        tokio::fs::create_dir_all(&dir.0).await.map_err(ise)?;
+        let tmp = dir.0.join(format!("src.{ext}"));
         let mut f = tokio::fs::File::create(&tmp).await.map_err(ise)?;
         let mut hash = Sha256::new();
         let mut size: u64 = 0;
+        let mut checked: u64 = 0;
         while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.to_string()))? {
             size += chunk.len() as u64;
             if size > MAX_FILE {
-                drop(f);
-                let _ = tokio::fs::remove_dir_all(&dir).await;
                 return Err(bad(format!("{name}: larger than 2 GB")));
+            }
+            if size - checked > 64 << 20 {
+                checked = size;
+                disk_ok(&app).map_err(full)?;
             }
             hash.update(&chunk);
             f.write_all(&chunk).await.map_err(ise)?;
@@ -647,11 +845,11 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
         f.flush().await.map_err(ise)?;
         drop(f);
         let sid = format!("sha256:{}", hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let r = store_upload(&app, &tmp, &name, &ext, &sid, &dir).await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let r = store_upload(&app, &tmp, &name, &ext, &sid, &dir.0).await;
+        drop(dir);
         match r {
             Ok(id) => added.push(id),
-            Err(e) => errors.push(format!("{name}: {e}")),
+            Err(e) => errors.push(scrub(&app, &format!("{name}: {e}"))),
         }
     }
     if let Some(p) = playlist { let _ = db::add_to_playlist(&app.db.lock().unwrap(), p, &added); }
@@ -671,7 +869,7 @@ async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str, d
     let album_artist = tag("album_artist").or_else(|| tag("albumartist")).unwrap_or_else(|| artist.clone());
     let track_no = tag("track").and_then(|t| t.split('/').next()?.trim().parse().ok());
     let year = tag("date").or_else(|| tag("year")).and_then(|d| d.get(..4)?.parse().ok());
-    let folder = app.paths.library.join(download::safe(&album_artist, "Unknown Artist")).join(download::safe(&album, "Singles"));
+    let folder = download::album_dir(&app.paths.library, &album_artist, &album);
     tokio::fs::create_dir_all(&folder).await.map_err(|e| e.to_string())?;
     let file_stem = match track_no.filter(|_| !album.is_empty()) {
         Some(n) => format!("{n:02} {}", download::safe(&title, "Track")),
@@ -737,23 +935,72 @@ async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q)
     let path = PathBuf::from(&t.path);
     if q.fmt.as_deref() == Some("aac") && !["aac", "mp3"].contains(&t.codec.as_str()) {
         let cached = app.paths.cache.join(format!("{id}.m4a"));
-        // Two conversions at a time; a second request for the same song waits for the first.
+        if cached.exists() {
+            touch(&cached);   // the cache is trimmed least recently used first, by mtime
+            return serve_file(&cached, req).await;
+        }
+        // One conversion per song: a second request for the same song waits on its lock and then
+        // finds the cached file. At most two conversions run at a time.
         static TRANSCODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        let _slot = if cached.exists() { None } else { TRANSCODES.acquire().await.ok() };
+        static RUNNING: Mutex<Option<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
+        let lock = RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).entry(id).or_default().clone();
+        let held = lock.lock().await;
         if !cached.exists() {
-            let part = app.paths.cache.join(format!("{id}.{}.part.m4a", seq()));
+            if disk_ok(&app).is_err() {
+                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            }
+            let _slot = TRANSCODES.acquire().await.ok();
+            let part = download::TempFile(app.paths.cache.join(format!("{id}.{}.part.m4a", seq())));
             let mut c = tokio::process::Command::new(&app.paths.ffmpeg);
             c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&path)
-                .args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part).kill_on_drop(true);
-            download::hide(&mut c);
-            match c.output().await {
-                Ok(o) if o.status.success() => { let _ = std::fs::rename(&part, &cached); }
-                _ => { let _ = std::fs::remove_file(&part); return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
+                .args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part.0);
+            match download::run_capped(c, 900, 1 << 20).await {
+                Ok(o) if o.status.success() => { let _ = std::fs::rename(&part.0, &cached); }
+                _ => {
+                    drop(held);
+                    if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&id); }
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
             }
+            let dir = app.paths.cache.clone();
+            tokio::task::spawn_blocking(move || trim_cache(&dir, CACHE_MAX));
         }
+        drop(held);
+        if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&id); }
         return serve_file(&cached, req).await;
     }
     serve_file(&path, req).await
+}
+
+fn touch(f: &Path) {
+    if let Ok(file) = std::fs::File::options().write(true).open(f) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// The AAC copies kept for browsers without Opus/FLAC: at most 2 GB, least recently played go first.
+const CACHE_MAX: u64 = 2 << 30;
+fn trim_cache(dir: &Path, max: u64) {
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (p, Ok(m)) = (e.path(), e.metadata()) else { continue };
+        if !m.is_file() { continue; }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let mtime = m.modified().unwrap_or(now);
+        if name.ends_with(".part.m4a") {
+            // a conversion that died with the server
+            if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(3600) { let _ = std::fs::remove_file(&p); }
+        } else if name.ends_with(".m4a") {
+            files.push((mtime, m.len(), p));
+        }
+    }
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, len, p) in files {
+        if total <= max { break; }
+        if std::fs::remove_file(&p).is_ok() { total -= len; }   // one being served stays (Windows refuses)
+    }
 }
 
 async fn cover(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, req: Request) -> Response {
@@ -770,22 +1017,118 @@ use db::Track;
 async fn keep_ytdlp_current(app: Arc<App>) {
     loop {
         if !app.paths.ytdlp.exists() {
-            log!("yt-dlp is missing from {}; run scripts/install.ps1", app.paths.ytdlp.display());
+            // Not fetched from here on purpose: Defender's ML heuristic quarantined an earlier copy of
+            // this server for downloading an .exe itself. scripts/install.ps1 fetches it, SHA-256 checked.
+            log!("yt-dlp is missing from {}; downloads will fail until scripts/install.ps1 is run again (it fetches yt-dlp with its SHA-256 checked)",
+                app.paths.ytdlp.display());
         } else {
             let mut c = tokio::process::Command::new(&app.paths.ytdlp);
-            c.arg("-U").kill_on_drop(true);
-            download::hide(&mut c);
-            if let Ok(Ok(o)) = tokio::time::timeout(Duration::from_secs(180), c.output()).await {
+            c.args(["--ignore-config", "-U"]);
+            if let Ok(o) = download::run_capped(c, 180, 1 << 20).await {
                 let out = String::from_utf8_lossy(&o.stdout);
                 if let Some(l) = out.lines().rev().find(|l| !l.trim().is_empty()) { log!("yt-dlp -U: {}", l.trim()); }
             }
-        }
-        let mut c = tokio::process::Command::new(&app.paths.ytdlp);
-        c.arg("--version").kill_on_drop(true);
-        download::hide(&mut c);
-        if let Ok(o) = c.output().await {
-            *app.ytdlp_version.write().unwrap() = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let mut c = tokio::process::Command::new(&app.paths.ytdlp);
+            c.args(["--ignore-config", "--version"]);
+            if let Ok(o) = download::run_capped(c, 60, 4096).await {
+                *app.ytdlp_version.write().unwrap() = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            }
         }
         tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn b64(b: &[u8]) -> String { base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b) }
+    fn mint(pair: &Ed25519KeyPair, p: Value) -> String {
+        let body = b64(p.to_string().as_bytes());
+        format!("v2.{body}.{}", b64(pair.sign(format!("v2.{body}").as_bytes()).as_ref()))
+    }
+    fn pair() -> Ed25519KeyPair {
+        let rng = ring::rand::SystemRandom::new();
+        Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap()
+    }
+
+    #[test]
+    fn a_v2_assertion_is_checked_against_the_key_the_pinned_host_and_the_clock() {
+        let (k, other) = (pair(), pair());
+        let public = k.public_key().as_ref().to_vec();
+        let me = json!({"sub": "1", "login": "o", "host": HOST, "iat": 1000, "exp": 1060, "amr": ["hwk"]});
+        assert_eq!(verify_v2(&public, &mint(&k, me.clone()), HOST, 1030.0).unwrap()["sub"], "1");
+        assert!(verify_v2(&public, &mint(&other, me.clone()), HOST, 1030.0).is_none());
+        assert!(verify_v2(&public, &mint(&k, me.clone()), HOST, 1061.0).is_none());
+        assert!(verify_v2(&public, &mint(&k, me.clone()), HOST, 969.0).is_none());
+        // a token for another site, whatever Host the request claims
+        let mut west = me.clone();
+        west["host"] = json!("west.spherein.space");
+        assert!(verify_v2(&public, &mint(&k, west), HOST, 1030.0).is_none());
+        // v1 is never accepted, nor a payload without amr
+        assert!(verify_v2(&public, &mint(&k, me.clone()).replacen("v2", "v1", 1), HOST, 1030.0).is_none());
+        let mut no_amr = me;
+        no_amr.as_object_mut().unwrap().remove("amr");
+        assert!(verify_v2(&public, &mint(&k, no_amr), HOST, 1030.0).is_none());
+    }
+
+    #[test]
+    fn a_guest_assertion_is_signed_in_as_a_guest_and_may_not_write() {
+        let k = pair();
+        let dir = std::env::temp_dir().join(format!("sphere-music-key-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut der = ED25519_SPKI_PREFIX.to_vec();
+        der.extend_from_slice(k.public_key().as_ref());
+        let pem = format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", base64::engine::general_purpose::STANDARD.encode(&der));
+        assert_eq!(parse_public_pem(&pem).unwrap(), k.public_key().as_ref());
+        std::fs::write(dir.join("signing.pub"), &pem).unwrap();
+        std::env::set_var("SPHERE_AUTH_PUBLIC_KEY_FILE", dir.join("signing.pub"));
+        let now = db::now();
+        let guest = mint(&k, json!({"sub": "1", "login": "guest", "host": HOST, "iat": now, "exp": now + 60, "amr": ["guest"]}));
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static(HOST));
+        h.insert("x-sphere-auth", HeaderValue::from_str(&guest).unwrap());
+        let who = signed_in(&h).expect("a valid guest is signed in");
+        assert!(who.guest && !who.local);
+        // a request claiming loopback while relayed is nobody
+        let mut relayed = HeaderMap::new();
+        relayed.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8860"));
+        relayed.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert!(signed_in(&relayed).is_none());
+        std::env::remove_var("SPHERE_AUTH_PUBLIC_KEY_FILE");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(guest_may(&Method::POST, "/api/tracks/12/play"));
+        assert!(guest_may(&Method::PATCH, "/api/tracks/12"));
+        for (m, p) in [(Method::DELETE, "/api/tracks/12"), (Method::POST, "/api/upload"), (Method::POST, "/api/download"),
+            (Method::POST, "/api/download/album"), (Method::POST, "/api/jobs/clear"), (Method::POST, "/api/jobs/3/retry"),
+            (Method::DELETE, "/api/jobs/3"), (Method::POST, "/api/playlists"), (Method::PATCH, "/api/playlists/1"),
+            (Method::DELETE, "/api/playlists/1"), (Method::POST, "/api/playlists/1/tracks"), (Method::POST, "/api/playlists/1/move"),
+            (Method::DELETE, "/api/playlists/1/entries/2"), (Method::POST, "/api/tracks/x/play"), (Method::POST, "/api/tracks/1/play/x")] {
+            assert!(!guest_may(&m, p), "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn local_paths_are_scrubbed_from_errors() {
+        assert_eq!(replace_ignore_case("ERROR: c:\\users\\Bob\\x.opus: bad", "C:\\Users\\bob", "~"), "ERROR: ~\\x.opus: bad");
+        assert_eq!(replace_ignore_case("a C:/D/x C:/d/y", "c:/d", "<data>"), "a <data>/x <data>/y");
+    }
+
+    #[test]
+    fn the_transcode_cache_drops_the_oldest_first() {
+        let dir = std::env::temp_dir().join(format!("sphere-music-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, name) in ["1.m4a", "2.m4a", "3.m4a"].iter().enumerate() {
+            let f = dir.join(name);
+            std::fs::write(&f, vec![0u8; 1000]).unwrap();
+            let file = std::fs::File::options().write(true).open(&f).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(100 - i as u64 * 10)).unwrap();
+        }
+        trim_cache(&dir, 2000);
+        assert!(!dir.join("1.m4a").exists() && dir.join("2.m4a").exists() && dir.join("3.m4a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

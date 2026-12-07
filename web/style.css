@@ -403,3 +403,6 @@ dialog::backdrop { background: rgba(0, 0, 0, .7); }
 
 /* YouTube's embedded player: plays songs not downloaded yet, never seen */
 .yt-frame { position: fixed; right: 0; bottom: 0; width: 200px; height: 200px; border: 0; opacity: 0; pointer-events: none; z-index: -1; }
+
+/* guest links: listen and like only */
+.guest .owner-only { display: none !important; }

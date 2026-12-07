@@ -22,7 +22,12 @@ pub fn spawn_workers(app: Arc<App>) {
                 match job {
                     Some((id, meta)) => {
                         let started = Instant::now();
-                        let r = run(&app, id, &meta).await;
+                        let r = match crate::disk_ok(&app) {
+                            Ok(()) => run(&app, id, &meta).await,
+                            Err(e) => Err(e),
+                        };
+                        // yt-dlp's and ffmpeg's messages can name folders on this PC; the error goes to /api/jobs.
+                        let r = r.map_err(|e| crate::scrub(&app, &e));
                         let c = app.db.lock().unwrap();
                         match r {
                             Ok(Outcome::Track(t)) => {
@@ -30,9 +35,9 @@ pub fn spawn_workers(app: Arc<App>) {
                                     rusqlite::params![id, t, db::now()]);
                                 log!("job {id} done in {:.1}s -> track {t}", started.elapsed().as_secs_f64());
                             }
-                            Ok(Outcome::Expanded(n)) => {
+                            Ok(Outcome::Expanded(note)) => {
                                 let _ = c.execute("UPDATE jobs SET status='expanded', progress=1, error=?2, finished_at=?3 WHERE id=?1",
-                                    rusqlite::params![id, format!("{n} tracks queued"), db::now()]);
+                                    rusqlite::params![id, note, db::now()]);
                                 app.notify.notify_waiters();
                             }
                             Err(e) => {
@@ -53,7 +58,65 @@ pub fn spawn_workers(app: Arc<App>) {
 
 pub enum Outcome {
     Track(i64),
-    Expanded(usize),
+    /// a playlist page turned into jobs; the note says how many
+    Expanded(String),
+}
+
+/// A temporary folder removed when this goes out of scope, on every exit path.
+pub struct TempDir(pub PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+/// A temporary file removed when this goes out of scope unless it was renamed away.
+pub struct TempFile(pub PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Entries taken from one playlist page, at most.
+pub const MAX_EXPAND: usize = 500;
+/// yt-dlp -J output read into memory, at most.
+const MAX_JSON: usize = 32 << 20;
+
+/// Runs a tool with a time limit (killed when it runs out, or when the caller goes away), stdout
+/// read up to `cap` bytes (more is an error), and the last 256 KiB of stderr kept.
+pub async fn run_capped(mut cmd: Command, secs: u64, cap: usize) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    hide(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let (out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let work = async move {
+        // Owns the pipe: past the cap it is closed, so the tool's next write fails and it stops.
+        let read_out = async move {
+            let mut o = Vec::new();
+            out.take(cap as u64 + 1).read_to_end(&mut o).await.map(|_| o)
+        };
+        let read_err = async move {
+            let (mut e, mut buf) = (Vec::new(), [0u8; 8192]);
+            loop {
+                match err.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        e.extend_from_slice(&buf[..n]);
+                        if e.len() > 512 << 10 { e.drain(..e.len() - (256 << 10)); }
+                    }
+                }
+            }
+            e
+        };
+        let (o, e) = tokio::join!(read_out, read_err);
+        let o = o.map_err(|e| e.to_string())?;
+        if o.len() > cap {
+            return Err("the tool's output was too large".to_string());   // child is killed on drop
+        }
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+        Ok(std::process::Output { status, stdout: o, stderr: e })
+    };
+    tokio::time::timeout(Duration::from_secs(secs), work).await.map_err(|_| format!("took longer than {secs} s"))?
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -93,6 +156,7 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
         (format!("https://music.youtube.com/watch?v={v}"), Some(format!("yt:{v}")))
     } else if let Some(u) = s(&meta, "url") {
         // Checked again here: queued jobs also come from playlist pages, not only from the form.
+        crate::net::check_source(&u)?;
         crate::net::check_public(&u).await?;
         let probe = ytdlp_json(app, &["--flat-playlist", "-J", "--", &u]).await?;
         if probe["_type"].as_str() == Some("playlist") {
@@ -103,7 +167,8 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
             (Some(k), Some(i)) => Some(format!("{}:{i}", k.to_lowercase())),
             _ => None,
         };
-        (s(&probe, "webpage_url").unwrap_or(u), sid)
+        let page = s(&probe, "webpage_url").filter(|p| crate::net::check_source(p).is_ok()).unwrap_or(u);
+        (page, sid)
     } else {
         return Err("job has nothing to download".into());
     };
@@ -118,11 +183,11 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
         }
     }
 
-    let tmp = app.paths.tmp.join(format!("job-{id}"));
-    let _ = tokio::fs::remove_dir_all(&tmp).await;
-    tokio::fs::create_dir_all(&tmp).await.map_err(|e| e.to_string())?;
-    let r = fetch_and_store(app, id, &url, source_id, &meta, &tmp).await;
-    let _ = tokio::fs::remove_dir_all(&tmp).await;
+    let tmp = TempDir(app.paths.tmp.join(format!("job-{id}")));
+    let _ = tokio::fs::remove_dir_all(&tmp.0).await;
+    tokio::fs::create_dir_all(&tmp.0).await.map_err(|e| e.to_string())?;
+    let r = fetch_and_store(app, id, &url, source_id, &meta, &tmp.0).await;
+    drop(tmp);
     let track = r?;
     if let Some(p) = playlist {
         let _ = db::add_to_playlist(&app.db.lock().unwrap(), p, &[track]);
@@ -146,6 +211,12 @@ fn library_match(app: &App, artist: &str, title: &str, duration: f64) -> Option<
 fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) -> Result<Outcome, String> {
     let entries = probe["entries"].as_array().cloned().unwrap_or_default();
     let c = app.db.lock().unwrap();
+    // Bounded by the page size cap and by the room left in the queue.
+    let room = (db::MAX_QUEUED - db::active_jobs(&c).map_err(|e| e.to_string())?).max(0) as usize;
+    let limit = MAX_EXPAND.min(room);
+    if limit == 0 {
+        return Err(format!("the download queue is full ({} at most); try again when it has emptied", db::MAX_QUEUED));
+    }
     let mut playlist = playlist;
     if playlist.is_none() && meta["new_playlist"].as_bool() == Some(true) {
         let name = s(probe, "title").unwrap_or_else(|| "Imported".into());
@@ -155,8 +226,9 @@ fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) ->
     let album = s(probe, "title").and_then(|t| t.strip_prefix("Album - ").map(String::from));
     let mut count = 0;
     for (i, e) in entries.iter().enumerate() {
+        if count >= limit { break; }
         let url = s(e, "url").or_else(|| s(e, "webpage_url"));
-        let Some(url) = url.filter(|u| crate::net::check_url(u).is_ok()) else { continue };
+        let Some(url) = url.filter(|u| crate::net::check_url(u).is_ok() && crate::net::check_source(u).is_ok()) else { continue };
         let mut m = json!({"kind": "url", "url": url, "title": s(e, "title"), "playlist_id": playlist});
         if e["ie_key"].as_str().map(|k| k.starts_with("Youtube")).unwrap_or(false) {
             if let Some(v) = s(e, "id").filter(|v| v.len() == 11 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
@@ -170,17 +242,18 @@ fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) ->
         db::add_job(&c, &m).map_err(|e| e.to_string())?;
         count += 1;
     }
-    Ok(Outcome::Expanded(count))
+    let left = entries.len().saturating_sub(count);
+    Ok(Outcome::Expanded(if count == limit && left > 0 {
+        format!("{count} tracks queued; the rest were left out (at most {limit} at a time)")
+    } else {
+        format!("{count} tracks queued")
+    }))
 }
 
 pub async fn ytdlp_json(app: &App, args: &[&str]) -> Result<Value, String> {
     let mut cmd = Command::new(&app.paths.ytdlp);
-    cmd.args(app.ytdlp_base()).args(args).kill_on_drop(true).stdin(Stdio::null());
-    hide(&mut cmd);
-    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| "yt-dlp took too long".to_string())?
-        .map_err(|e| format!("yt-dlp: {e}"))?;
+    cmd.args(app.ytdlp_base()).args(args);
+    let out = run_capped(cmd, 120, MAX_JSON).await.map_err(|e| format!("yt-dlp: {e}"))?;
     if !out.status.success() {
         return Err(last_error(&String::from_utf8_lossy(&out.stderr)));
     }
@@ -295,7 +368,7 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
     let src_url = s(&info, "webpage_url").unwrap_or_else(|| url.to_string());
 
     // 4. place it in the library: Artist/Album/NN Title.ext
-    let dir = app.paths.library.join(safe(&album_artist, "Unknown Artist")).join(safe(&album, "Singles"));
+    let dir = album_dir(&app.paths.library, &album_artist, &album);
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     let stem = match track_no.filter(|_| !album.is_empty()) {
         Some(nr) => format!("{nr:02} {}", safe(&title, "Track")),
@@ -313,9 +386,9 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
         if !v.is_empty() { ff.arg("-metadata").arg(format!("{k}={v}")); }
     }
     if ext == "m4a" { ff.args(["-movflags", "+faststart"]); }
-    ff.arg(&staged).kill_on_drop(true);
-    hide(&mut ff);
-    let out = ff.output().await.map_err(|e| format!("ffmpeg: {e}"))?;
+    ff.arg(&staged);
+    // a stream copy: even a 2 GB file takes well under this
+    let out = run_capped(ff, 600, 1 << 20).await.map_err(|e| format!("ffmpeg: {e}"))?;
     if !out.status.success() {
         return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("failed")));
     }
@@ -407,10 +480,8 @@ pub async fn ffprobe(app: &App, f: &Path) -> Result<Probe, String> {
     // file and nothing over the network, and only real audio containers are accepted: playlist
     // formats (HLS, concat, SDP...) make ffmpeg open other files and addresses they name.
     c.args(["-protocol_whitelist", "file", "-v", "error", "-show_entries", "format=format_name,duration,bit_rate:format_tags:stream=codec_type,codec_name,sample_rate,bit_rate:stream_tags:stream_disposition=attached_pic", "-of", "json"])
-        .arg(f)
-        .kill_on_drop(true);
-    hide(&mut c);
-    let out = c.output().await.map_err(|e| format!("ffprobe: {e}"))?;
+        .arg(f);
+    let out = run_capped(c, 60, 4 << 20).await.map_err(|e| format!("ffprobe: {e}"))?;
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "ffprobe could not read the file".to_string())?;
     const CONTAINERS: &[&str] = &["flac", "mp3", "mov", "mp4", "m4a", "ogg", "wav", "w64", "aac", "aiff", "wv", "ape", "matroska", "webm",
         "mpegts", "flv", "asf", "caf", "ac3", "eac3"];
@@ -442,9 +513,8 @@ pub async fn ffprobe(app: &App, f: &Path) -> Result<Probe, String> {
 
 pub async fn loudness(app: &App, f: &Path) -> Option<f64> {
     let mut c = Command::new(&app.paths.ffmpeg);
-    c.args(["-nostdin", "-hide_banner", "-nostats", "-protocol_whitelist", "file", "-i"]).arg(f).args(["-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]).kill_on_drop(true);
-    hide(&mut c);
-    let out = tokio::time::timeout(Duration::from_secs(120), c.output()).await.ok()?.ok()?;
+    c.args(["-nostdin", "-hide_banner", "-nostats", "-protocol_whitelist", "file", "-i"]).arg(f).args(["-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]);
+    let out = run_capped(c, 300, 1 << 20).await.ok()?;
     let err = String::from_utf8_lossy(&out.stderr);
     let summary = &err[err.rfind("Summary:")?..];
     let line = summary.lines().find(|l| l.trim_start().starts_with("I:"))?;
@@ -479,10 +549,8 @@ pub async fn encode_cover(app: &App, src: &Path, dest: &Path) -> bool {
     let mut c = Command::new(&app.paths.ffmpeg);
     c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(src)
         .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale='min(1200,iw)':-2:flags=lanczos", "-q:v", "2", "-update", "1"])
-        .arg(dest)
-        .kill_on_drop(true);
-    hide(&mut c);
-    matches!(c.output().await, Ok(o) if o.status.success()) && dest.exists()
+        .arg(dest);
+    matches!(run_capped(c, 60, 1 << 20).await, Ok(o) if o.status.success()) && dest.exists()
 }
 
 /// File-system-safe name for Windows (no reserved characters or device names, no trailing dot).
@@ -495,17 +563,46 @@ pub fn safe(name: &str, fallback: &str) -> String {
     if s.chars().count() > 90 {
         s = s.chars().take(90).collect::<String>().trim_end_matches(['.', ' ']).to_string();
     }
-    let upper = s.to_uppercase();
-    let base = upper.split('.').next().unwrap_or("");
-    if s.is_empty() || ["CON", "PRN", "AUX", "NUL"].contains(&base)
-        || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4)
-    {
+    if s.is_empty() || reserved(&s) {
         return fallback.to_string();
     }
     s
 }
 
+/// A Windows device name, whatever follows it: "CON", "con.txt", "CON .x", "COM¹", "CONIN$".
+/// Windows drops trailing spaces from the part before the first dot when it matches these.
+fn reserved(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    let base = upper.split('.').next().unwrap_or("").trim_end_matches([' ', '.']);
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&base) {
+        return true;
+    }
+    let digit = |rest: &str| matches!(rest, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}");
+    base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT")).is_some_and(digit)
+}
+
+/// The longest full path a library file may have: under Windows' classic 260, so every player
+/// and Explorer can open it.
+const MAX_PATH: usize = 240;
+
+/// <root>\<artist>\<album>, the two names shortened when the root is deep enough that a file
+/// in there would not fit under MAX_PATH.
+pub fn album_dir(root: &Path, artist: &str, album: &str) -> PathBuf {
+    let (a, b) = (safe(artist, "Unknown Artist"), safe(album, "Singles"));
+    let room = MAX_PATH.saturating_sub(root.to_string_lossy().chars().count() + 2 + 60);   // 60 left for the file name
+    let each = (room / 2).clamp(12, 90);
+    let cut = |s: &str, fb: &str| {
+        let t: String = s.chars().take(each).collect::<String>().trim_end_matches(['.', ' ']).to_string();
+        if t.is_empty() || reserved(&t) { fb.to_string() } else { t }
+    };
+    root.join(cut(&a, "Unknown Artist")).join(cut(&b, "Singles"))
+}
+
+/// A free file name in `dir`, the stem shortened so the whole path stays under MAX_PATH.
 pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let room = MAX_PATH.saturating_sub(dir.to_string_lossy().chars().count() + 1 + ext.len() + 1 + 6);   // 6: " (999)"
+    let mut stem: String = stem.chars().take(room.max(8)).collect::<String>().trim_end_matches(['.', ' ']).to_string();
+    if stem.is_empty() || reserved(&stem) { stem = "Track".into(); }
     let mut p = dir.join(format!("{stem}.{ext}"));
     let mut i = 2;
     while p.exists() {
@@ -513,6 +610,61 @@ pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         i += 1;
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_names_are_never_file_names() {
+        for n in ["CON", "con", "con.txt", "CON .x", "Con  .flac", "NUL.", "COM1", "com9.opus", "COM\u{b9}", "lpt\u{b3}.mp3", "LPT0",
+            "CONIN$", "conout$.txt", "AUX . x"] {
+            assert_eq!(safe(n, "Track"), "Track", "{n:?}");
+        }
+        for n in ["Conan", "COM10", "Console", "LPT", "Nullsleep", "COMa"] {
+            assert_eq!(safe(n, "Track"), n, "{n:?}");
+        }
+        assert_eq!(safe("a<b>:c?.", "x"), "a_b__c_");
+    }
+
+    #[test]
+    fn library_paths_stay_short() {
+        let root = Path::new("C:\\Music\\Sphere Music");
+        let long = "x".repeat(300);
+        let dir = album_dir(root, &long, &long);
+        let p = unique(&dir, &long, "opus");
+        assert!(p.to_string_lossy().chars().count() <= MAX_PATH, "{} chars", p.to_string_lossy().chars().count());
+        let deep = PathBuf::from(format!("C:\\{}", "d".repeat(150)));
+        let p = unique(&album_dir(&deep, &long, &long), &long, "flac");
+        assert!(p.to_string_lossy().chars().count() <= MAX_PATH + 6, "{} chars", p.to_string_lossy().chars().count());
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_runs_too_long_is_stopped() {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        let t = Instant::now();
+        assert!(run_capped(c, 1, 1024).await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn too_much_output_is_refused() {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "for /L %i in (1,1,5000) do @echo 0123456789012345678901234567890123456789"]);
+        let r = run_capped(c, 20, 1000).await;
+        assert!(matches!(r, Err(e) if e.contains("too large")));
+    }
+
+    #[test]
+    fn temp_dirs_are_removed_on_drop() {
+        let d = std::env::temp_dir().join(format!("sphere-music-tmp-test-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("x")).unwrap();
+        std::fs::write(d.join("x").join("f"), b"1").unwrap();
+        { let _g = TempDir(d.clone()); }
+        assert!(!d.exists());
+    }
 }
 
 pub async fn move_file(from: &Path, to: &Path) -> Result<(), String> {

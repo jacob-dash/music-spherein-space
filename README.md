@@ -21,7 +21,7 @@ browser ─► Cloudflare ─► cloudflared ─► sphere-auth :8700 (enforce) 
   anything else queued. When the file lands, playback moves to the local copy at the same spot.
   If YouTube won't embed a song, it starts as soon as the download finishes.
 - **Paste a link**: YouTube / YouTube Music videos, playlists and albums, SoundCloud, Bandcamp,
-  anything yt-dlp handles. **Spotify** playlist, album or track links are imported by matching each
+  Deezer. **Spotify** playlist, album or track links are imported by matching each
   song on YouTube Music (artist, title, length; Spotify's page lists up to 100 songs of a playlist).
   Songs already in the library are reused, not downloaded twice.
 - **Upload** your own files (drag and drop anywhere): FLAC, ALAC, WAV, MP3, Opus… kept byte-for-byte.
@@ -67,10 +67,27 @@ Plain files any player can open. `MUSIC_LIBRARY` and `SPHERE_MUSIC_DATA` overrid
 | Status | `music` entry in Nova's `config.json` `services`: shown on status.spherein.space; Nova's repair loop opens a repair job if it stays down past the task's own restarts |
 
 The server binds 127.0.0.1 only. Requests with the music host must carry the gateway's
-`X-Sphere-Auth` header (HMAC with `%LOCALAPPDATA%\sphere-auth\shared.key`, checked here too);
-loopback requests (`Host: 127.0.0.1`, with no forwarding headers) come from this PC and are
-trusted. Writes must carry the exact `Origin` of the address they were sent to (only local tools
-without an `Origin` are excused), so other websites cannot post to it.
+`X-Sphere-Auth` header, **v2 only** (Ed25519, checked against `%LOCALAPPDATA%\sphere-auth\signing.pub`,
+re-read whenever the gateway rewrites it on start; the assertion must name `music.spherein.space`
+itself, whatever `Host` the request claims). The gateway's site entry has `"assertion": "v2"`.
+**Guest links** (`amr: ["guest"]`) can browse, play and like songs; every other write (downloads,
+uploads, deletes, tag edits, playlists, the queue) gets a 403, and the page hides those controls.
+Loopback requests (`Host: 127.0.0.1`, with no forwarding headers) come from this PC and may read;
+loopback writes also need `X-Music-Token` with the token in `%LOCALAPPDATA%\sphere-music\local-token.txt`
+(made on first start; nothing local writes to the API today). Writes must carry the exact `Origin`
+of the address they were sent to (only local tools without an `Origin` are excused), and streams
+and covers refuse cross-site requests (`Sec-Fetch-Site`), so other websites cannot post to it or
+make it transcode.
+
+Limits: links must be YouTube / YouTube Music, SoundCloud, Bandcamp, Spotify or Deezer (for
+everyone; yt-dlp runs with `--use-extractors default,-generic`); at most 200 jobs waiting and 500
+entries taken from one playlist page; nothing is downloaded, uploaded or transcoded with less than
+5 GB free; the AAC cache is trimmed to 2 GB (least recently played first); every ffmpeg, ffprobe
+and yt-dlp run has a time limit and is killed when it runs out (the real ffmpeg.exe is used, not
+Chocolatey's shim, so nothing is left running); a job that was running when the server stopped
+three times is marked failed instead of being started again. Job errors shown in the page have
+this PC's folder names removed. If `yt-dlp.exe` goes missing it is not fetched by the server (that
+is what Defender flagged once); rerun the installer.
 
 Pasted links and cover URLs may only name public internet addresses (`src/net.rs`): private,
 loopback and link-local addresses are refused before yt-dlp runs, and the server's own HTTP

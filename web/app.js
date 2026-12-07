@@ -143,6 +143,10 @@ async function loadState() {
   S.activeJobs = j.active_jobs;
   S.libBytes = j.library_bytes;
   S.libraryPath = j.library_path;
+  // A guest link may listen and like songs; everything that changes the library is hidden
+  // (the server refuses it anyway).
+  S.guest = !!j.guest;
+  document.body.classList.toggle('guest', S.guest);
   S.bySource = new Map(j.tracks.filter((t) => t.source_id).map((t) => [t.source_id, t.id]));
   S.loaded = true;
   if (S.target && !S.playlists.some((p) => String(p.id) === String(S.target))) S.target = '';
@@ -330,6 +334,16 @@ function playlistPicker(anchor, ids) {
 // ------------------------------------------------------------ track menus ----
 function trackMenu(e, t, opts = {}) {
   e.preventDefault?.();
+  if (S.guest) {
+    return menu(e, [
+      { label: 'Play next', icon: 'playNext', action: () => { Q.playNext([t.id]); toast('Playing next'); } },
+      { label: 'Add to queue', icon: 'queue', action: () => { Q.enqueue([t.id]); toast('Added to queue'); } },
+      '-',
+      { label: t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', icon: t.liked ? 'heartFill' : 'heart', action: () => like(t) },
+      t.album && { label: 'Go to album', icon: 'album', action: () => { location.hash = `#/album/${encodeURIComponent(albumKey(t))}`; } },
+      t.artist && { label: 'Go to artist', icon: 'user', action: () => { location.hash = `#/artist/${encodeURIComponent((t.album_artist || t.artist).split(', ')[0])}`; } },
+    ]);
+  }
   menu(e, [
     { label: 'Play next', icon: 'playNext', action: () => { Q.playNext([t.id]); toast('Playing next'); } },
     { label: 'Add to queue', icon: 'queue', action: () => { Q.enqueue([t.id]); toast('Added to queue'); } },
@@ -392,7 +406,7 @@ function trackRow(t, i, opts) {
       iconBtn(t.liked ? 'heartFill' : 'heart', t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', () => like(t), `like ${t.liked ? 'liked' : ''}`),
       iconBtn('more', 'More', (e) => trackMenu(e, t, opts), 'more')),
   );
-  if (opts.draggable !== false && !matchMedia('(pointer: coarse)').matches) {
+  if (opts.draggable !== false && !S.guest && !matchMedia('(pointer: coarse)').matches) {
     row.draggable = true;
     row.addEventListener('dragstart', (e) => {
       e.dataTransfer.setData('text/x-music-tracks', JSON.stringify([t.id]));
@@ -428,6 +442,7 @@ function trackList(tracks, opts) {
 
 // -------------------------------------------------------------- downloads ----
 async function downloadSong(s, btn) {
+  if (S.guest) return;
   try {
     const body = { video_id: s.video_id, title: s.title, artist: s.artist, album: s.album, cover: s.cover, duration: s.duration };
     if (S.target) body.playlist_id = +S.target;
@@ -440,7 +455,7 @@ async function downloadSong(s, btn) {
 }
 // A song played before it's in the library: download it now, ahead of anything else queued.
 function fetchNow(t) {
-  if (t.requested) return;
+  if (t.requested || S.guest) return;   // a guest just listens through YouTube's player
   t.requested = true;
   const body = { video_id: t.video_id, title: t.title, artist: t.artist, album: t.album || null, cover: t.art, duration: t.duration, now: true };
   if (S.target) body.playlist_id = +S.target;
@@ -450,6 +465,7 @@ function fetchNow(t) {
   }).catch((e) => { t.requested = false; toast(e.message); });
 }
 async function downloadAlbum(browseId, opts = {}) {
+  if (S.guest) return;
   try {
     const body = { browse_id: browseId, new_playlist: !!opts.newPlaylist };
     if (S.target && !opts.newPlaylist) body.playlist_id = +S.target;
@@ -461,6 +477,7 @@ async function downloadAlbum(browseId, opts = {}) {
   } catch (e) { toast(e.message); }
 }
 async function downloadLink(url, newPlaylist) {
+  if (S.guest) return;
   try {
     const body = { url, new_playlist: newPlaylist };
     if (S.target && !newPlaylist) body.playlist_id = +S.target;
@@ -509,7 +526,8 @@ async function refreshSearchState() {
 
 // ---------------------------------------------------------------- uploads ----
 function upload(files) {
-  files = [...files].filter((f) => /\.(flac|mp3|m4a|opus|ogg|wav|aac|aiff?|wv|ape|webm|mka)$/i.test(f.name));
+  if (S.guest) return;
+  files =[...files].filter((f) => /\.(flac|mp3|m4a|opus|ogg|wav|aac|aiff?|wv|ape|webm|mka)$/i.test(f.name));
   if (!files.length) return toast('No audio files there');
   const fd = new FormData();
   for (const f of files) fd.append('file', f, f.name);
@@ -531,7 +549,7 @@ function upload(files) {
 $('file-input').addEventListener('change', (e) => { upload(e.target.files); e.target.value = ''; });
 let dragDepth = 0;
 const isFileDrag = (e) => e.dataTransfer?.types?.includes('Files');
-addEventListener('dragenter', (e) => { if (isFileDrag(e)) { dragDepth++; $('dropzone').hidden = false; } });
+addEventListener('dragenter', (e) => { if (isFileDrag(e) && !S.guest) { dragDepth++; $('dropzone').hidden = false; } });
 addEventListener('dragleave', (e) => { if (isFileDrag(e) && --dragDepth <= 0) { dragDepth = 0; $('dropzone').hidden = true; } });
 addEventListener('dragover', (e) => { if (isFileDrag(e)) e.preventDefault(); });
 addEventListener('drop', (e) => { if (isFileDrag(e)) { e.preventDefault(); dragDepth = 0; $('dropzone').hidden = true; upload(e.dataTransfer.files); } });
@@ -961,7 +979,7 @@ function drawSidebar() {
     ...S.playlists.map((p) => {
       const a = el('a', { href: `#/playlist/${p.id}`, class: r.name === 'playlist' && +r.arg === p.id ? 'on' : '' }, mosaic(p.covers),
         el('div', {}, el('b', { text: p.name }), el('small', { text: `Playlist · ${plural(p.count, 'song')}` })));
-      a.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('text/x-music-tracks')) { e.preventDefault(); a.classList.add('drop'); } });
+      a.addEventListener('dragover', (e) => { if (!S.guest && e.dataTransfer.types.includes('text/x-music-tracks')) { e.preventDefault(); a.classList.add('drop'); } });
       a.addEventListener('dragleave', () => a.classList.remove('drop'));
       a.addEventListener('drop', (e) => { e.preventDefault(); a.classList.remove('drop'); try { addToPlaylist(p.id, JSON.parse(e.dataTransfer.getData('text/x-music-tracks'))); } catch { /* */ } });
       return a;
@@ -1027,7 +1045,7 @@ function emptyLibrary() {
   return el('div', { class: 'empty' }, icon('music'), el('h2', { text: 'Your library is empty' }),
     el('p', { text: 'Search for songs and albums, paste a YouTube, SoundCloud, Bandcamp or Spotify link, or drop your own files here.' }),
     el('div', { class: 'row-flex' }, el('a', { class: 'btn accent', href: '#/search' }, icon('search'), 'Find music'),
-      el('button', { class: 'btn ghost', type: 'button', onclick: () => $('file-input').click() }, icon('upload'), 'Upload files')));
+      el('button', { class: 'btn ghost owner-only', type: 'button', onclick: () => $('file-input').click() }, icon('upload'), 'Upload files')));
 }
 function viewHome() {
   const all = [...S.tracks.values()];
@@ -1095,6 +1113,7 @@ function searchResults(q) {
     if (S.playlists.length || S.tracks.size) out.push(el('div', { class: 'section-head' }, el('h2', { text: 'Browse your library' })), el('div', { class: 'cards' }, albums().slice(0, 6).map(albumCard)));
     return out;
   }
+  if (isUrl(q) && S.guest) return [el('p', { class: 'hint', text: 'Guest links can listen, not download.' })];
   if (isUrl(q)) {
     const spotify = /open\.spotify\.com\/(playlist|album|track)/.test(q);
     const check = el('input', { type: 'checkbox', checked: !/track|watch\?v=[^&]+$/.test(q) && !S.target });
@@ -1102,7 +1121,7 @@ function searchResults(q) {
       el('div', { class: 'row-flex' }, icon('link'), el('b', { text: spotify ? 'Import from Spotify' : 'Download from link' })),
       el('code', { text: q }),
       el('p', { class: 'hint', text: spotify ? 'Each song is matched on YouTube Music by artist, title and length, then downloaded. Spotify\'s page lists up to 100 songs of a playlist.'
-        : 'YouTube and YouTube Music videos, playlists and albums, SoundCloud, Bandcamp, and most other sites yt-dlp supports.' }),
+        : 'YouTube and YouTube Music videos, playlists and albums, SoundCloud, Bandcamp and Deezer links.' }),
       el('label', { class: 'check' }, check, 'Make a playlist from it (for playlists and albums)'),
       el('div', {}, el('button', { class: 'btn accent', type: 'button', onclick: (e) => { e.target.disabled = true; downloadLink(q, check.checked); } }, icon('download'), spotify ? 'Import' : 'Download')))];
   }
@@ -1129,7 +1148,7 @@ function remoteList(songs, opts = {}) {
   const rows = songs.map((s, i) => {
     const unavailable = !s.video_id && !s.track_id, pid = pids[i];
     const action = s.track_id || s.queued ? statePill(s) : unavailable ? el('span', { class: 'state-pill', text: 'Unavailable' }) : null;
-    const dl = !action ? iconBtn('download', 'Download', (e) => downloadSong({ ...s, album: s.album || opts.album, cover: s.cover || opts.cover }, e.currentTarget)) : null;
+    const dl = !action && !S.guest ? iconBtn('download', 'Download', (e) => downloadSong({ ...s, album: s.album || opts.album, cover: s.cover || opts.cover }, e.currentTarget)) : null;
     const play = () => { if (pid != null) Q.playList(ids, ids.indexOf(pid), opts.label || 'Search', location.hash); };
     return el('div', { class: `tr ${unavailable ? 'unavailable' : ''} ${pid != null && Q.current === pid ? 'playing' : ''}`, onclick: (e) => { if (!e.target.closest('a,button')) play(); } },
       el('div', { class: 'n' }, el('span', { class: 'idx', text: s.track_no || i + 1 }), pid != null ? iconBtn('play', 'Play', play, 'hover-play') : el('span')),
@@ -1164,9 +1183,9 @@ function viewRemoteAlbum(r) {
         el('div', { class: 'hero-meta' }, el('b', { text: a.artist }), a.year ? el('span', { text: `· ${a.year}` }) : null, el('span', { text: `· ${plural(a.tracks.length, 'song')}, ${longDur(total)}` })))),
     el('div', { class: 'actions' },
       avail.length ? el('button', { class: 'play-big', type: 'button', 'aria-label': 'Play', onclick: () => Q.playList(avail.map((t) => previewOf(t, { album: a.title, cover: a.cover })), 0, a.title, location.hash) }, icon('play')) : null,
-      missing.length ? el('button', { class: 'btn accent', type: 'button', onclick: (e) => { e.currentTarget.disabled = true; downloadAlbum(a.browse_id, { newPlaylist: check.checked }).then(() => { missing.forEach((t) => { t.queued = true; }); rerender(); }); } },
+      S.guest ? null : missing.length ? el('button', { class: 'btn accent', type: 'button', onclick: (e) => { e.currentTarget.disabled = true; downloadAlbum(a.browse_id, { newPlaylist: check.checked }).then(() => { missing.forEach((t) => { t.queued = true; }); rerender(); }); } },
         icon('download'), missing.length === avail.length ? 'Download album' : `Download ${plural(missing.length, 'missing song')}`) : el('span', { class: 'state-pill ok' }, icon('checkCircle'), have.length === avail.length ? 'All in your library' : 'Downloading'),
-      missing.length ? el('label', { class: 'check' }, check, 'Also make it a playlist') : null),
+      missing.length && !S.guest ? el('label', { class: 'check' }, check, 'Also make it a playlist') : null),
     remoteList(a.tracks.map((t) => ({ ...t })), { noCover: true, album: a.title, cover: a.cover, label: a.title }),
   ];
 }
@@ -1182,7 +1201,7 @@ function viewLibrary(r) {
     el('button', { type: 'button', class: tab === k ? 'on' : '', text: label, onclick: () => { location.hash = `#/library?tab=${k}`; } })));
   const filter = el('input', { class: 'field', type: 'search', placeholder: 'Filter', value: filterVal, style: { 'max-width': '260px' }, 'aria-label': 'Filter library' });
   const head = el('div', { class: 'row-flex' }, el('h1', { text: 'Your Library', style: { 'font-size': '1.5em' } }), el('span', { class: 'spacer' }),
-    el('button', { class: 'btn ghost', type: 'button', onclick: () => $('file-input').click(), title: 'Add FLAC, MP3, M4A… files. Kept byte-for-byte.' }, icon('upload'), 'Upload'));
+    el('button', { class: 'btn ghost owner-only', type: 'button', onclick: () => $('file-input').click(), title: 'Add FLAC, MP3, M4A… files. Kept byte-for-byte.' }, icon('upload'), 'Upload'));
   const body = el('div', { style: { display: 'grid', gap: '16px' } });
   const draw = () => {
     const f = norm(filter.value);
@@ -1198,7 +1217,7 @@ function viewLibrary(r) {
       body.replaceChildren(el('div', { class: 'cards' },
         el('div', { class: 'card', onclick: () => { location.hash = '#/liked'; } }, likedArt(), el('div', {}, el('b', { text: 'Liked Songs' }), el('small', { text: plural([...S.tracks.values()].filter((t) => t.liked).length, 'song') }))),
         S.playlists.filter((p) => !f || norm(p.name).includes(f)).map(playlistCard),
-        el('div', { class: 'card', onclick: () => newPlaylist() }, el('div', { class: 'cover' }, icon('plus')), el('div', {}, el('b', { text: 'New playlist' })))));
+        el('div', { class: 'card owner-only', onclick: () => newPlaylist() }, el('div', { class: 'cover' }, icon('plus')), el('div', {}, el('b', { text: 'New playlist' })))));
     } else {
       const cmp = { added: (a, b) => b.added_at - a.added_at, title: (a, b) => a.title.localeCompare(b.title), artist: (a, b) => a.artist.localeCompare(b.artist) || a.album.localeCompare(b.album) || (a.track_no ?? 0) - (b.track_no ?? 0),
         album: (a, b) => a.album.localeCompare(b.album) || (a.track_no ?? 0) - (b.track_no ?? 0), plays: (a, b) => b.plays - a.plays }[sort];
@@ -1264,19 +1283,19 @@ function viewPlaylist(r) {
   };
   const firstCover = rows.find((t) => t.cover)?.id;
   return [
-    hero({ art: mosaic(p.covers), kind: 'Playlist', title: p.name, editable: true, onRename: rename, tintId: firstCover,
+    hero({ art: mosaic(p.covers), kind: 'Playlist', title: p.name, editable: !S.guest, onRename: rename, tintId: firstCover,
       meta: [el('span', { text: `${plural(rows.length, 'song')}${rows.length ? `, ${longDur(rows.reduce((a, t) => a + t.duration, 0))}` : ''}` })] }),
     playActions(ids, p.name, href, [
-      el('button', { class: 'btn ghost', type: 'button', onclick: () => { S.target = String(id); store.set('target', S.target); location.hash = '#/search'; } }, icon('plus'), 'Find songs'),
-      iconBtn('more', 'More', (e) => menu(e, [
+      S.guest ? null : el('button', { class: 'btn ghost', type: 'button', onclick: () => { S.target = String(id); store.set('target', S.target); location.hash = '#/search'; } }, icon('plus'), 'Find songs'),
+      iconBtn('more', 'More', (e) => menu(e, S.guest ? [{ label: 'Add all to queue', icon: 'queue', action: () => { Q.enqueue(ids); toast('Added to queue'); } }] : [
         { label: 'Rename', icon: 'edit', action: rename },
         { label: 'Add all to queue', icon: 'queue', action: () => { Q.enqueue(ids); toast('Added to queue'); } },
         { label: 'Download songs into this playlist', icon: 'download', action: () => { S.target = String(id); store.set('target', S.target); location.hash = '#/search'; } },
         '-', { label: 'Delete playlist', icon: 'trash', danger: true, action: del }])),
     ]),
-    rows.length ? trackList(rows, { label: p.name, href, showAdded: true, added: (t) => t.entry_added, playlistId: id, entries: rows.map((t) => t.entry), onDrop: move })
+    rows.length ? trackList(rows, { label: p.name, href, showAdded: true, added: (t) => t.entry_added, playlistId: S.guest ? null : id, entries: rows.map((t) => t.entry), onDrop: S.guest ? null : move })
       : el('div', { class: 'empty' }, el('p', { text: 'This playlist is empty.' }), el('p', { class: 'hint', text: 'Drag songs onto it in the sidebar, use “Add to playlist” in any song\'s menu, or download straight into it from Search.' })),
-    rows.length ? null : addSongsPanel(id),
+    rows.length || S.guest ? null : addSongsPanel(id),
   ];
 }
 function addSongsPanel(pid) {
@@ -1305,7 +1324,7 @@ function viewAlbum(r) {
       meta: [el('a', { href: `#/artist/${encodeURIComponent(a.artist)}`, text: a.artist, style: { 'font-weight': '600' } }), a.year ? el('span', { text: `· ${a.year}` }) : null,
         el('span', { text: `· ${plural(a.tracks.length, 'song')}, ${longDur(total)}` }), q ? el('span', { class: 'tag', text: q }) : null] }),
     playActions(ids, a.title, href, [
-      iconBtn('plus', 'Add album to playlist', (e) => playlistPicker(e, ids)),
+      S.guest ? null : iconBtn('plus', 'Add album to playlist', (e) => playlistPicker(e, ids)),
       iconBtn('globe', 'Find the full album on YouTube Music', () => { S.search.q = ''; location.hash = `#/search?q=${encodeURIComponent(`${a.artist} ${a.title}`)}&type=albums`; }),
     ]),
     trackList(a.tracks, { label: a.title, href, noCover: true, showAlbum: false, number: (t, i) => t.track_no || i + 1 }),
@@ -1331,7 +1350,7 @@ function viewDownloads() {
   const wrap = el('div', { class: 'jobs', id: 'jobs' });
   setTimeout(drawJobs);
   return [el('div', { class: 'row-flex' }, el('h1', { text: 'Downloads', style: { 'font-size': '1.5em' } }), el('span', { class: 'spacer' }),
-    el('button', { class: 'btn ghost', type: 'button', onclick: async () => { await api('/api/jobs/clear', { body: {} }); poll(); } }, 'Clear finished')),
+    el('button', { class: 'btn ghost owner-only', type: 'button', onclick: async () => { await api('/api/jobs/clear', { body: {} }); poll(); } }, 'Clear finished')),
   el('p', { class: 'hint', text: 'Each download keeps the source\'s best audio stream as-is (no re-encoding), adds the cover and tags, and measures loudness so songs play at an even level.' }),
   wrap];
 }
@@ -1358,8 +1377,8 @@ function drawJobs() {
         el('small', { class: j.status === 'failed' ? 'err' : '', text: status }), bar),
       el('div', { class: 'job-acts' },
         t ? iconBtn('play', 'Play', () => Q.playList([t.id], 0, t.title, '#/downloads')) : null,
-        j.status === 'failed' ? iconBtn('retry', 'Try again', async () => { await api(`/api/jobs/${j.id}/retry`, { body: {} }); S.activeJobs++; poll(); }) : null,
-        j.status !== 'running' ? iconBtn('close', j.status === 'queued' ? 'Cancel' : 'Remove', async () => { await api(`/api/jobs/${j.id}`, { method: 'DELETE' }); poll(); }) : null));
+        j.status === 'failed' && !S.guest ? iconBtn('retry', 'Try again', async () => { await api(`/api/jobs/${j.id}/retry`, { body: {} }); S.activeJobs++; poll(); }) : null,
+        j.status !== 'running' && !S.guest ? iconBtn('close', j.status === 'queued' ? 'Cancel' : 'Remove', async () => { await api(`/api/jobs/${j.id}`, { method: 'DELETE' }); poll(); }) : null));
   }));
 }
 
