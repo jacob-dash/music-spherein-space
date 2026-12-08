@@ -9,6 +9,7 @@ mod db;
 mod deezer;
 mod download;
 mod net;
+mod sphere_auth;
 mod spotify;
 mod ytm;
 
@@ -275,7 +276,7 @@ async fn main() {
 // ------------------------------------------------------------------ auth ----
 // The gateway signs every request of a signed-in visitor: X-Sphere-Auth v2, an Ed25519
 // signature checked with the gateway's public key (%LOCALAPPDATA%\sphere-auth\signing.pub),
-// 60 s, naming music.spherein.space. v1 (the shared HMAC key) is not accepted.
+// 60 s, naming music.spherein.space: sphere_auth.rs (vendored from auth-spherein-space/clients).
 // Guest links carry amr ["guest"]: they may listen and like songs, nothing else.
 // Loopback Host = this PC; its writes also need the token in <data>\local-token.txt.
 const OPEN: &[&str] = &["/healthz", "/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico"];
@@ -286,49 +287,6 @@ pub struct Who {
     pub login: String,
     pub guest: bool,
     pub local: bool,
-}
-
-const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
-
-/// The raw 32-byte key from a PEM `PUBLIC KEY` (SubjectPublicKeyInfo for Ed25519).
-fn parse_public_pem(pem: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).map(str::trim).collect();
-    let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    (der.len() == 44 && der[..12] == ED25519_SPKI_PREFIX).then(|| der[12..].to_vec())
-}
-
-/// The gateway's public key. It makes a new pair on every start and rewrites signing.pub, so
-/// the file is read again whenever its modification time changes.
-fn public_key() -> Option<Vec<u8>> {
-    static CACHE: Mutex<Option<(std::time::SystemTime, Vec<u8>)>> = Mutex::new(None);
-    let f = std::env::var_os("SPHERE_AUTH_PUBLIC_KEY_FILE").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("sphere-auth").join("signing.pub")
-    });
-    let mtime = std::fs::metadata(&f).ok()?.modified().ok()?;
-    let mut cache = CACHE.lock().unwrap();
-    if let Some((m, k)) = cache.as_ref() {
-        if *m == mtime { return Some(k.clone()); }
-    }
-    let key = parse_public_pem(&std::fs::read_to_string(&f).ok()?)?;
-    *cache = Some((mtime, key.clone()));
-    Some(key)
-}
-
-/// The verified payload of a v2 assertion for `host`, or None: Ed25519 over "v2.<body>", the
-/// payload's host exactly `host` (pinned, never taken from the request), current, with an amr list.
-pub fn verify_v2(public: &[u8], token: &str, host: &str, now: f64) -> Option<Value> {
-    use base64::Engine;
-    let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok();
-    let mut it = token.split('.');
-    let (v, body, sig) = (it.next()?, it.next()?, it.next()?);
-    if v != "v2" || body.is_empty() || sig.is_empty() || it.next().is_some() {
-        return None;
-    }
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(format!("v2.{body}").as_bytes(), &b64(sig)?).ok()?;
-    let p: Value = serde_json::from_slice(&b64(body)?).ok()?;
-    let current = p["exp"].as_f64()? >= now && p["iat"].as_f64()? <= now + 30.0;
-    (p["host"].as_str() == Some(host) && current && p["amr"].is_array()).then_some(p)
 }
 
 static LOCAL_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -387,9 +345,9 @@ fn signed_in(headers: &HeaderMap) -> Option<Who> {
         return None;
     }
     let token = headers.get("x-sphere-auth")?.to_str().ok()?;
-    let p = verify_v2(&public_key()?, token, HOST, db::now() as f64)?;
+    let p = sphere_auth::verify(&sphere_auth::public_key()?, token, HOST, db::now() as f64, true)?;
     let login = p["login"].as_str().unwrap_or_default().to_string();
-    let guest = login == "guest" || p["amr"].as_array().is_some_and(|a| a.iter().any(|m| m.as_str() == Some("guest")));
+    let guest = login == "guest" || sphere_auth::is_guest(&p);
     Some(Who { login, guest, local: false })
 }
 
@@ -1059,19 +1017,19 @@ mod tests {
         let (k, other) = (pair(), pair());
         let public = k.public_key().as_ref().to_vec();
         let me = json!({"sub": "1", "login": "o", "host": HOST, "iat": 1000, "exp": 1060, "amr": ["hwk"]});
-        assert_eq!(verify_v2(&public, &mint(&k, me.clone()), HOST, 1030.0).unwrap()["sub"], "1");
-        assert!(verify_v2(&public, &mint(&other, me.clone()), HOST, 1030.0).is_none());
-        assert!(verify_v2(&public, &mint(&k, me.clone()), HOST, 1061.0).is_none());
-        assert!(verify_v2(&public, &mint(&k, me.clone()), HOST, 969.0).is_none());
+        assert_eq!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 1030.0, true).unwrap()["sub"], "1");
+        assert!(sphere_auth::verify(&public, &mint(&other, me.clone()), HOST, 1030.0, true).is_none());
+        assert!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 1061.0, true).is_none());
+        assert!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 969.0, true).is_none());
         // a token for another site, whatever Host the request claims
         let mut west = me.clone();
         west["host"] = json!("west.spherein.space");
-        assert!(verify_v2(&public, &mint(&k, west), HOST, 1030.0).is_none());
+        assert!(sphere_auth::verify(&public, &mint(&k, west), HOST, 1030.0, true).is_none());
         // v1 is never accepted, nor a payload without amr
-        assert!(verify_v2(&public, &mint(&k, me.clone()).replacen("v2", "v1", 1), HOST, 1030.0).is_none());
+        assert!(sphere_auth::verify(&public, &mint(&k, me.clone()).replacen("v2", "v1", 1), HOST, 1030.0, true).is_none());
         let mut no_amr = me;
         no_amr.as_object_mut().unwrap().remove("amr");
-        assert!(verify_v2(&public, &mint(&k, no_amr), HOST, 1030.0).is_none());
+        assert!(sphere_auth::verify(&public, &mint(&k, no_amr), HOST, 1030.0, true).is_none());
     }
 
     #[test]
@@ -1079,10 +1037,10 @@ mod tests {
         let k = pair();
         let dir = std::env::temp_dir().join(format!("sphere-music-key-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut der = ED25519_SPKI_PREFIX.to_vec();
+        let mut der = sphere_auth::ED25519_SPKI_PREFIX.to_vec();
         der.extend_from_slice(k.public_key().as_ref());
         let pem = format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", base64::engine::general_purpose::STANDARD.encode(&der));
-        assert_eq!(parse_public_pem(&pem).unwrap(), k.public_key().as_ref());
+        assert_eq!(sphere_auth::ed25519_from_pem(&pem).unwrap(), k.public_key().as_ref());
         std::fs::write(dir.join("signing.pub"), &pem).unwrap();
         std::env::set_var("SPHERE_AUTH_PUBLIC_KEY_FILE", dir.join("signing.pub"));
         let now = db::now();
