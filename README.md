@@ -63,7 +63,7 @@ Plain files any player can open. `MUSIC_LIBRARY` and `SPHERE_MUSIC_DATA` overrid
 | Tools | `yt-dlp.exe` in `%LOCALAPPDATA%\sphere-music\bin`: the installer fetches it from the GitHub release with its SHA-256 checked; it updates itself daily (`yt-dlp -U`). Uses Node for YouTube's player script. ffmpeg/ffprobe from `PATH` |
 | Data | `%LOCALAPPDATA%\sphere-music\`: `music.db`, `server.log`, `cache\`, `tmp\` |
 | Gateway | `music.spherein.space` in sphere-auth's `sphere.config.json`, `enforce` (icons and manifest open) |
-| Tunnel | `node scripts/tunnel-add.mjs add` / `remove` (one ingress rule + DNS record, other hosts probed before and after, rolled back if any gets worse) |
+| Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- music.spherein.space` (or `node scripts/tunnel-add.mjs remove music.spherein.space`; one ingress rule + DNS record, other hosts probed before and after, rolled back if any gets worse) |
 | Status | `music` entry in Nova's `config.json` `services`: shown on status.spherein.space; Nova's repair loop opens a repair job if it stays down past the task's own restarts |
 
 The server binds 127.0.0.1 only. Requests with the music host must carry the gateway's
