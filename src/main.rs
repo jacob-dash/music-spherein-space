@@ -9,6 +9,7 @@ mod db;
 mod deezer;
 mod download;
 mod net;
+mod owners;
 mod sphere_auth;
 mod spotify;
 mod ytm;
@@ -265,12 +266,62 @@ async fn main() {
         .route("/", get(|| async { asset("index.html") }))
         .route("/{file}", get(|UrlPath(f): UrlPath<String>| async move { asset(&f) }))
         .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn(deadline))
         .with_state(app.clone());
 
     let port = std::env::var("SPHERE_MUSIC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("the port is taken");
     log!("listening on http://127.0.0.1:{port}");
-    axum::serve(listener, router).await.unwrap();
+    serve(listener, router).await;
+}
+
+// ------------------------------------------------------------ timeouts ----
+// axum::serve sets no hyper timer, so hyper's header-read timeout never fires there: a client
+// could hold a connection open forever by sending headers a byte at a time. This is the same
+// loop with a timer. HEADER_READ covers only the request head (and idle keep-alive), never a body.
+const HEADER_READ: Duration = Duration::from_secs(30);
+// Time from the request head to the response head on ordinary routes. Not the body either way:
+// a long download or a slow upload body is never cut by it.
+const RESPONSE_START: Duration = Duration::from_secs(120);
+
+async fn serve(listener: tokio::net::TcpListener, router: Router) {
+    loop {
+        let sock = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                log!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                router.clone().oneshot(req.map(axum::body::Body::new))
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HEADER_READ)
+                .serve_connection(hyper_util::rt::TokioIo::new(sock), svc)
+                .await;
+        });
+    }
+}
+
+/// Routes whose response may legitimately start late: an upload reads its whole body (up to
+/// 4 GiB) before answering, and `/stream/{id}?fmt=aac` converts the song first (up to 15 min).
+fn no_deadline(path: &str) -> bool {
+    path == "/api/upload" || path.starts_with("/stream/")
+}
+
+async fn deadline(req: Request, next: Next) -> Response {
+    if no_deadline(req.uri().path()) {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(RESPONSE_START, next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => err(StatusCode::GATEWAY_TIMEOUT, "the server took too long to answer"),
+    }
 }
 
 // ------------------------------------------------------------------ auth ----
@@ -346,6 +397,10 @@ fn signed_in(headers: &HeaderMap) -> Option<Who> {
     }
     let token = headers.get("x-sphere-auth")?.to_str().ok()?;
     let p = sphere_auth::verify(&sphere_auth::public_key()?, token, HOST, db::now() as f64, true)?;
+    // The gateway vouches for the account; only the owner's may in (guests carry the owner's sub).
+    if !owners::is_owner(&p) {
+        return None;
+    }
     let login = p["login"].as_str().unwrap_or_default().to_string();
     let guest = login == "guest" || sphere_auth::is_guest(&p);
     Some(Who { login, guest, local: false })
@@ -416,14 +471,41 @@ async fn guard(mut req: Request, next: Next) -> Response {
 // ---------------------------------------------------------------- assets ----
 macro_rules! web {
     ($($name:literal => $ty:literal),* $(,)?) => {
-        fn asset(name: &str) -> Response {
+        fn web_file(name: &str) -> Option<(&'static str, &'static [u8])> {
             match name {
-                $($name => ([(header::CONTENT_TYPE, $ty), (header::CACHE_CONTROL, "no-cache")],
-                    include_bytes!(concat!("../web/", $name)).as_slice()).into_response(),)*
-                _ => StatusCode::NOT_FOUND.into_response(),
+                $($name => Some(($ty, include_bytes!(concat!("../web/", $name)).as_slice())),)*
+                _ => None,
             }
         }
     };
+}
+
+// index.html links these as /app.js?v=<hash of the file>, so a browser keeps them for a year and fetches them
+// again only when a build changes them. index.html itself stays no-cache, so it always names the current hash.
+const VERSIONED: [&str; 2] = ["app.js", "style.css"];
+
+static INDEX_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut html = String::from_utf8_lossy(web_file("index.html").expect("web/index.html").1).into_owned();
+    for f in VERSIONED {
+        let digest = Sha256::digest(web_file(f).expect("versioned web file").1);
+        let tag: String = digest[..5].iter().map(|b| format!("{b:02x}")).collect();
+        html = html.replace(&format!("\"/{f}\""), &format!("\"/{f}?v={tag}\""));
+    }
+    html
+});
+
+fn asset(name: &str) -> Response {
+    if name == "index.html" {
+        return ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
+            INDEX_HTML.as_str()).into_response();
+    }
+    match web_file(name) {
+        Some((ty, body)) => {
+            let cache = if VERSIONED.contains(&name) { "private, max-age=31536000, immutable" } else { "no-cache" };
+            ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, cache)], body).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 web! {
     "index.html" => "text/html; charset=utf-8",
@@ -1043,13 +1125,30 @@ mod tests {
         assert_eq!(sphere_auth::ed25519_from_pem(&pem).unwrap(), k.public_key().as_ref());
         std::fs::write(dir.join("signing.pub"), &pem).unwrap();
         std::env::set_var("SPHERE_AUTH_PUBLIC_KEY_FILE", dir.join("signing.pub"));
+        std::env::set_var("SPHERE_OWNER_IDS", "1");
         let now = db::now();
+        let with = |token: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static(HOST));
+            h.insert("x-sphere-auth", HeaderValue::from_str(token).unwrap());
+            h
+        };
         let guest = mint(&k, json!({"sub": "1", "login": "guest", "host": HOST, "iat": now, "exp": now + 60, "amr": ["guest"]}));
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, HeaderValue::from_static(HOST));
-        h.insert("x-sphere-auth", HeaderValue::from_str(&guest).unwrap());
-        let who = signed_in(&h).expect("a valid guest is signed in");
+        let who = signed_in(&with(&guest)).expect("a valid guest is signed in");
         assert!(who.guest && !who.local);
+        // the owner, by id
+        let owner = mint(&k, json!({"sub": "1", "login": "o", "host": HOST, "iat": now, "exp": now + 60, "amr": ["hwk"]}));
+        let who = signed_in(&with(&owner)).expect("the owner is signed in");
+        assert!(!who.guest && !who.local && who.login == "o");
+        // a valid assertion for any other account is nobody, owner or guest
+        let stranger = mint(&k, json!({"sub": "2", "login": "o", "host": HOST, "iat": now, "exp": now + 60, "amr": ["hwk"]}));
+        assert!(signed_in(&with(&stranger)).is_none());
+        let stranger_guest = mint(&k, json!({"sub": "2", "login": "guest", "host": HOST, "iat": now, "exp": now + 60, "amr": ["guest"]}));
+        assert!(signed_in(&with(&stranger_guest)).is_none());
+        // no owner ids configured: nobody, not everybody
+        std::env::set_var("SPHERE_OWNER_IDS", "");
+        assert!(signed_in(&with(&owner)).is_none());
+        std::env::remove_var("SPHERE_OWNER_IDS");
         // a request claiming loopback while relayed is nobody
         let mut relayed = HeaderMap::new();
         relayed.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8860"));
@@ -1066,6 +1165,14 @@ mod tests {
             (Method::DELETE, "/api/playlists/1"), (Method::POST, "/api/playlists/1/tracks"), (Method::POST, "/api/playlists/1/move"),
             (Method::DELETE, "/api/playlists/1/entries/2"), (Method::POST, "/api/tracks/x/play"), (Method::POST, "/api/tracks/1/play/x")] {
             assert!(!guest_may(&m, p), "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn uploads_and_streams_have_no_response_deadline() {
+        assert!(no_deadline("/api/upload") && no_deadline("/stream/12"));
+        for p in ["/api/state", "/api/search", "/api/uploads", "/cover/1", "/", "/healthz"] {
+            assert!(!no_deadline(p), "{p}");
         }
     }
 
