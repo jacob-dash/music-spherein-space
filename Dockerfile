@@ -24,6 +24,7 @@ COPY --from=build /sphere-music /app/sphere-music
 COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
 COPY --from=fetch /out/yt-dlp /opt/yt-dlp
 COPY --from=fetch /out/qjs /usr/local/bin/qjs
+COPY --from=fetch /out/tini /usr/local/bin/tini
 ENV SPHERE_MUSIC_BIND=0.0.0.0 \
     SPHERE_MUSIC_DATA=/data \
     SPHERE_MUSIC_TMP=/work \
@@ -35,4 +36,6 @@ ENV SPHERE_MUSIC_BIND=0.0.0.0 \
     MUSIC_JS_RUNTIME=quickjs:/usr/local/bin/qjs
 USER 65532:65532
 EXPOSE 8860
-ENTRYPOINT ["/app/sphere-music"]
+# tini is PID 1: it passes SIGTERM on (the server hands running downloads back to the queue and exits)
+# and reaps orphaned tool processes, which the server itself would leave as zombies.
+ENTRYPOINT ["/usr/local/bin/tini", "--", "/app/sphere-music"]

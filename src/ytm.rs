@@ -66,7 +66,8 @@ async fn call(http: &reqwest::Client, endpoint: &str, body: Value) -> Result<Val
     if !r.status().is_success() {
         return Err(format!("YouTube Music answered {}", r.status()));
     }
-    r.json().await.map_err(|e| format!("YouTube Music: {e}"))
+    let body = crate::net::body_capped(r, 16 << 20).await.map_err(|e| format!("YouTube Music: {e}"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("YouTube Music: {e}"))
 }
 
 fn runs(v: &Value) -> &[Value] {

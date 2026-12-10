@@ -1044,7 +1044,7 @@ function playlistCard(p) {
 }
 function emptyLibrary() {
   return el('div', { class: 'empty' }, icon('music'), el('h2', { text: 'Your library is empty' }),
-    el('p', { text: 'Search for songs and albums, paste a YouTube, SoundCloud, Bandcamp or Spotify link, or drop your own files here.' }),
+    el('p', { text: 'Search for songs and albums, paste a YouTube, SoundCloud, Bandcamp, Spotify or Deezer link, or drop your own files here.' }),
     el('div', { class: 'row-flex' }, el('a', { class: 'btn accent', href: '#/search' }, icon('search'), 'Find music'),
       el('button', { class: 'btn ghost owner-only', type: 'button', onclick: () => $('file-input').click() }, icon('upload'), 'Upload files')));
 }
@@ -1116,15 +1116,17 @@ function searchResults(q) {
   }
   if (isUrl(q) && S.guest) return [el('p', { class: 'hint', text: 'Guest links can listen, not download.' })];
   if (isUrl(q)) {
-    const spotify = /open\.spotify\.com\/(playlist|album|track)/.test(q);
+    // Spotify and Deezer lists are matched song by song on YouTube Music
+    const service = /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|track)/.test(q) ? 'Spotify'
+      : /deezer\.com\/(?:[a-z]{2}\/)?(playlist|album|track)\//.test(q) ? 'Deezer' : null;
     const check = el('input', { type: 'checkbox', checked: !/track|watch\?v=[^&]+$/.test(q) && !S.target });
     return [el('div', { class: 'link-card' },
-      el('div', { class: 'row-flex' }, icon('link'), el('b', { text: spotify ? 'Import from Spotify' : 'Download from link' })),
+      el('div', { class: 'row-flex' }, icon('link'), el('b', { text: service ? `Import from ${service}` : 'Download from link' })),
       el('code', { text: q }),
-      el('p', { class: 'hint', text: spotify ? 'Each song is matched on YouTube Music by artist, title and length, then downloaded. Spotify\'s page lists up to 100 songs of a playlist.'
-        : 'YouTube and YouTube Music videos, playlists and albums, SoundCloud, Bandcamp and Deezer links.' }),
+      el('p', { class: 'hint', text: service ? `Each song is matched on YouTube Music by artist, title and length, then downloaded.${service === 'Spotify' ? ' Spotify\'s page lists up to 100 songs of a playlist.' : ''}`
+        : 'YouTube and YouTube Music videos, playlists and albums, SoundCloud and Bandcamp links.' }),
       el('label', { class: 'check' }, check, 'Make a playlist from it (for playlists and albums)'),
-      el('div', {}, el('button', { class: 'btn accent', type: 'button', onclick: (e) => { e.target.disabled = true; downloadLink(q, check.checked); } }, icon('download'), spotify ? 'Import' : 'Download')))];
+      el('div', {}, el('button', { class: 'btn accent', type: 'button', onclick: (e) => { e.target.disabled = true; downloadLink(q, check.checked); } }, icon('download'), service ? 'Import' : 'Download')))];
   }
   const out = [];
   const nq = norm(q);

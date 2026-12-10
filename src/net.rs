@@ -21,6 +21,16 @@ pub fn public_ip(ip: IpAddr) -> bool {
                 return public_v4(v4);
             }
             let s = a.segments();
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+                return false;                                // 64:ff9b:1::/48 local-use NAT64
+            }
+            if s[0] == 0x2002 {
+                // 6to4: the next 32 bits are an IPv4 address
+                return public_v4(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
+            }
+            if s[0] == 0x2001 && s[1] == 0 {
+                return false;                                // Teredo tunnels can end anywhere
+            }
             if s[0] == 0x64 && s[1] == 0xff9b {
                 // NAT64: the last 32 bits are an IPv4 address
                 return public_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
@@ -116,6 +126,22 @@ impl reqwest::dns::Resolve for PublicDns {
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+/// A response body read up to `max` bytes (after decompression); more is an error, so a remote
+/// server can't make this one buffer whatever it likes.
+pub async fn body_capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    if r.content_length().is_some_and(|n| n > max as u64) {
+        return Err("the answer was too large".into());
+    }
+    let mut out = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + c.len() > max {
+            return Err("the answer was too large".into());
+        }
+        out.extend_from_slice(&c);
+    }
+    Ok(out)
 }
 
 /// Redirects are followed only to URLs that pass `check_url` (IP literals skip the resolver).
@@ -265,7 +291,8 @@ mod tests {
             "http://169.254.169.254/latest/meta-data", "http://2130706433/", "http://0x7f.1/", "http://0/", "http://[::ffff:127.0.0.1]/",
             "http://[fd00::1]/", "http://[fe80::1]/", "http://100.100.100.100/", "http://router/", "http://nas.local/", "http://LOCALHOST./",
             "file:///C:/Windows/win.ini", "ftp://example.com/", "javascript:alert(1)", "-o", "--exec=calc", "https://user:pw@example.com/",
-            "http://[64:ff9b::7f00:1]/", "http://172.16.0.1/", "http://0.0.0.0:8860/"] {
+            "http://[64:ff9b::7f00:1]/", "http://172.16.0.1/", "http://0.0.0.0:8860/", "http://[2002:7f00:1::]/", "http://[2002:c0a8:101::1]/",
+            "http://[2001:0:4136:e378::1]/", "http://[64:ff9b:1::a00:1]/"] {
             assert!(check_url(u).is_err(), "{u} should be refused");
         }
     }
@@ -309,7 +336,8 @@ mod tests {
     #[test]
     fn public_addresses_pass() {
         for u in ["https://music.youtube.com/watch?v=dQw4w9WgXcQ", "https://soundcloud.com/a/b", "http://93.184.216.34/", "https://[2606:4700::1111]/",
-            "https://lh3.googleusercontent.com/abc=w1200-h1200-l90-rj", "https://172.32.0.1/", "https://100.128.0.1/"] {
+            "https://lh3.googleusercontent.com/abc=w1200-h1200-l90-rj", "https://172.32.0.1/", "https://100.128.0.1/",
+            "https://[2002:5db8:d822::1]/", "https://[2001:4860:4860::8888]/"] {
             assert!(check_url(u).is_ok(), "{u} should pass");
         }
     }

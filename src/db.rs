@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_postgres::Row;
 
-/// pg_advisory_lock key for this app's migrations ("music" in ASCII).
+/// pg_advisory_lock key for this app's migrations ("music" in ASCII); +1 serialises enqueueing,
+/// +2 is the leader lock (the one copy that runs downloads).
 const LOCK_KEY: i64 = 0x6d75_7369_63;
+const LEADER_KEY: i64 = LOCK_KEY + 2;
 
 const MIGRATIONS: &[(i32, &str)] = &[(
     1,
@@ -117,6 +119,18 @@ pub struct Track {
 pub const TRACK_COLS: &str = "t.id,t.title,t.artist,t.album,t.album_artist,t.track_no,t.year,t.duration,t.path,t.cover,\
     t.codec,t.bitrate,t.sample_rate,t.size,t.loudness,t.source,t.source_id,t.liked,t.plays,t.last_played,t.added_at";
 
+#[derive(Default)]
+pub struct TrackEdit {
+    pub liked: Option<bool>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_no: Option<i64>,
+    pub year: Option<i64>,
+}
+
+#[derive(Clone)]
 pub struct NewTrack {
     pub title: String,
     pub artist: String,
@@ -162,14 +176,19 @@ pub fn to_abs(lib: &Path, stored: &str) -> String {
 /// Splits sslrootcert off the URL (tokio-postgres does not know it) and maps libpq's verify-*
 /// modes to `require`: rustls always checks the certificate chain and the host name.
 fn parse_url(url: &str) -> Res<(tokio_postgres::Config, Option<String>, bool)> {
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    // The query starts at the first '?' after the user info: a password may contain a raw '?'.
+    let after_user = url.rfind('@').map(|i| i + 1).or_else(|| url.find("://").map(|i| i + 3)).unwrap_or(0);
+    let (base, query) = match url[after_user..].find('?') {
+        Some(q) => (&url[..after_user + q], &url[after_user + q + 1..]),
+        None => (url, ""),
+    };
     let mut ca = std::env::var("PGSSLROOTCERT").ok().filter(|s| !s.is_empty());
     let mut tls = true;
     let mut keep = Vec::new();
     for kv in query.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         match k {
-            "sslrootcert" => ca = Some(v.replace("%3A", ":").replace("%2F", "/").replace("%5C", "\\")),
+            "sslrootcert" => ca = Some(pct_decode(v)),
             "sslmode" => {
                 tls = v != "disable";
                 keep.push(format!("sslmode={}", if tls { "require" } else { "disable" }));
@@ -182,11 +201,33 @@ fn parse_url(url: &str) -> Res<(tokio_postgres::Config, Option<String>, bool)> {
     Ok((cfg, ca, tls))
 }
 
+/// %XX escapes decoded (invalid ones are kept as they are).
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn tls_config(ca_file: Option<&str>) -> Res<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let file = ca_file.ok_or_else(|| DbErr("DATABASE_URL needs sslrootcert (or PGSSLROOTCERT) naming the cluster CA".into()))?;
     let pem = std::fs::read(file).map_err(|e| DbErr(format!("reading the database CA {file}: {e}")))?;
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    for cert in CertificateDer::pem_slice_iter(&pem) {
         let cert = cert.map_err(|e| DbErr(format!("database CA: {e}")))?;
         roots.add(cert).map_err(|e| DbErr(format!("database CA: {e}")))?;
     }
@@ -240,7 +281,7 @@ impl Db {
             Manager::from_config(cfg, tokio_postgres::NoTls, mgr_cfg)
         };
         let pool = Pool::builder(mgr)
-            .max_size(4)
+            .max_size(5)   // one of them is held by the leader lock
             .runtime(deadpool_postgres::Runtime::Tokio1)
             .wait_timeout(Some(Duration::from_secs(10)))
             .create_timeout(Some(Duration::from_secs(10)))
@@ -258,34 +299,50 @@ impl Db {
         Ok(self.pool.get().await?)
     }
 
-    /// Applies the migrations not yet recorded, one transaction each, under an advisory lock.
+    /// Applies the migrations not yet recorded, in one transaction under a transaction-level
+    /// advisory lock (released by the commit, or by the rollback if this is cancelled), waiting at
+    /// most 30 s for another copy that is migrating.
     pub async fn migrate(&self) -> Res<()> {
-        let c = self.c().await?;
-        c.execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY]).await?;
-        let r = async {
-            c.batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())")
-                .await?;
-            for (v, sql) in MIGRATIONS {
-                let done = c.query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[v]).await?.is_some();
-                if done {
-                    continue;
-                }
-                c.batch_execute(&format!("BEGIN; {sql}; INSERT INTO schema_migrations(version) VALUES({v}); COMMIT;")).await.map_err(|e| {
-                    DbErr(format!("migration {v}: {}", DbErr::from(e)))
-                })?;
+        let mut c = self.c().await?;
+        let tx = c.transaction().await?;
+        tx.batch_execute("SET LOCAL lock_timeout = '30s'").await?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK_KEY]).await?;
+        tx.batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+            .await?;
+        for (v, sql) in MIGRATIONS {
+            if tx.query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[v]).await?.is_some() {
+                continue;
             }
-            Ok::<_, DbErr>(())
+            tx.batch_execute(sql).await.map_err(|e| DbErr(format!("migration {v}: {}", DbErr::from(e))))?;
+            tx.execute("INSERT INTO schema_migrations(version) VALUES($1)", &[v]).await?;
         }
-        .await;
-        if r.is_err() {
-            let _ = c.batch_execute("ROLLBACK").await;
-        }
-        let _ = c.execute("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY]).await;
-        r
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The leader lock: a session advisory lock on a connection taken out of the pool for good, so
+    /// only one copy of the server (pod, Windows exe, a rollout overlap) runs downloads and puts
+    /// interrupted jobs back. None: another copy holds it. Dropping the client releases it.
+    pub async fn try_leader(&self) -> Res<Option<deadpool_postgres::ClientWrapper>> {
+        self.try_session_lock(LEADER_KEY).await
+    }
+
+    async fn try_session_lock(&self, key: i64) -> Res<Option<deadpool_postgres::ClientWrapper>> {
+        let c = deadpool_postgres::Object::take(self.c().await?);
+        let got: bool = c.query_one("SELECT pg_try_advisory_lock($1)", &[&key]).await?.get(0);
+        Ok(got.then_some(c))
     }
 
     /// At start: jobs left "running" by the last run go back in the queue, unless they have already
     /// been started MAX_ATTEMPTS times.
+    /// A running job handed back on a clean shutdown: queued again, and this start not counted.
+    pub async fn requeue_job(&self, id: i64) -> Res<()> {
+        let c = self.c().await?;
+        c.execute("UPDATE jobs SET status='queued', progress=0, attempts=GREATEST(attempts-1, 0) WHERE id=$1 AND status='running'", &[&id])
+            .await?;
+        Ok(())
+    }
+
     pub async fn requeue_interrupted(&self) -> Res<()> {
         let c = self.c().await?;
         c.execute(
@@ -352,48 +409,37 @@ impl Db {
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
-    pub async fn insert_track(&self, t: &NewTrack) -> Res<i64> {
+    /// The new track's id, or None when a track with the same source_id is already there (two jobs
+    /// for one song, or the same upload twice at once): the caller then uses that one.
+    pub async fn insert_track(&self, t: &NewTrack) -> Res<Option<i64>> {
         let c = self.c().await?;
         let path = to_rel(&self.lib, &t.path);
         let cover = t.cover.as_deref().map(|p| to_rel(&self.lib, p));
         let r = c
-            .query_one(
+            .query_opt(
                 "INSERT INTO tracks(title,artist,album,album_artist,track_no,year,duration,path,cover,codec,bitrate,sample_rate,size,
                     loudness,source,source_id,source_url,added_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-                 RETURNING id",
+                 ON CONFLICT (source_id) DO NOTHING RETURNING id",
                 &[&t.title, &t.artist, &t.album, &t.album_artist, &t.track_no, &t.year, &t.duration, &path, &cover, &t.codec,
                     &t.bitrate, &t.sample_rate, &t.size, &t.loudness, &t.source, &t.source_id, &t.source_url, &now()],
             )
             .await?;
-        Ok(r.get(0))
+        Ok(r.map(|r| r.get(0)))
     }
 
-    /// The owner's like: the time it was liked, 0 for none.
-    pub async fn set_like(&self, id: i64, liked: bool) -> Res<()> {
+    /// One edit of a track in one statement: the owner's like (the time it was first liked, 0 for
+    /// none) and any of the names and numbers; fields left None keep their value.
+    pub async fn edit_track(&self, id: i64, e: &TrackEdit) -> Res<()> {
         let c = self.c().await?;
-        c.execute("UPDATE tracks SET liked=$2 WHERE id=$1", &[&id, &if liked { now() } else { 0 }]).await?;
-        Ok(())
-    }
-
-    /// One text field of a track (title, artist, album, album_artist).
-    pub async fn set_text(&self, id: i64, col: &str, value: &str) -> Res<()> {
-        if !["title", "artist", "album", "album_artist"].contains(&col) {
-            return Err(DbErr(format!("not a text column: {col}")));
-        }
-        let c = self.c().await?;
-        c.execute(&format!("UPDATE tracks SET {col}=$2 WHERE id=$1"), &[&id, &value]).await?;
-        Ok(())
-    }
-
-    pub async fn set_track_no(&self, id: i64, n: i64) -> Res<()> {
-        let c = self.c().await?;
-        c.execute("UPDATE tracks SET track_no=$2 WHERE id=$1", &[&id, &n]).await?;
-        Ok(())
-    }
-
-    pub async fn set_year(&self, id: i64, y: i64) -> Res<()> {
-        let c = self.c().await?;
-        c.execute("UPDATE tracks SET year=$2 WHERE id=$1", &[&id, &y]).await?;
+        c.execute(
+            "UPDATE tracks SET
+                liked = CASE WHEN $2::bool IS NULL THEN liked WHEN $2 THEN (CASE WHEN liked <> 0 THEN liked ELSE $9 END) ELSE 0 END,
+                title = COALESCE($3, title), artist = COALESCE($4, artist), album = COALESCE($5, album),
+                album_artist = COALESCE($6, album_artist), track_no = COALESCE($7, track_no), year = COALESCE($8, year)
+             WHERE id=$1",
+            &[&id, &e.liked, &e.title, &e.artist, &e.album, &e.album_artist, &e.track_no, &e.year, &now()],
+        )
+        .await?;
         Ok(())
     }
 
@@ -538,19 +584,29 @@ impl Db {
     }
 
     /// Moves one entry before another (or to the end when `before` is None). False: not in this playlist.
+    /// One row is written (its position goes halfway between its new neighbours); the playlist is
+    /// renumbered only when two neighbours have come too close for that.
     pub async fn move_entry(&self, playlist: i64, entry: i64, before: Option<i64>) -> Res<bool> {
         let mut c = self.c().await?;
         let tx = c.transaction().await?;
-        let rows = tx.query("SELECT entry FROM playlist_tracks WHERE playlist_id=$1 ORDER BY pos, entry FOR UPDATE", &[&playlist]).await?;
-        let mut order: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
-        if !order.contains(&entry) {
+        let rows = tx.query("SELECT entry, pos FROM playlist_tracks WHERE playlist_id=$1 ORDER BY pos, entry FOR UPDATE", &[&playlist]).await?;
+        let list: Vec<(i64, f64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        if !list.iter().any(|(e, _)| *e == entry) {
             return Ok(false);
         }
-        order.retain(|e| *e != entry);
-        let at = before.and_then(|x| order.iter().position(|e| *e == x)).unwrap_or(order.len());
-        order.insert(at, entry);
-        for (i, e) in order.iter().enumerate() {
-            tx.execute("UPDATE playlist_tracks SET pos=$2 WHERE entry=$1", &[e, &(i as f64 + 1.0)]).await?;
+        let others: Vec<(i64, f64)> = list.into_iter().filter(|(e, _)| *e != entry).collect();
+        let at = before.and_then(|x| others.iter().position(|(e, _)| *e == x)).unwrap_or(others.len());
+        match new_pos(at.checked_sub(1).map(|i| others[i].1), others.get(at).map(|o| o.1)) {
+            Some(pos) => {
+                tx.execute("UPDATE playlist_tracks SET pos=$2 WHERE entry=$1", &[&entry, &pos]).await?;
+            }
+            None => {
+                let mut order: Vec<i64> = others.iter().map(|(e, _)| *e).collect();
+                order.insert(at, entry);
+                for (i, e) in order.iter().enumerate() {
+                    tx.execute("UPDATE playlist_tracks SET pos=$2 WHERE entry=$1", &[e, &(i as f64 + 1.0)]).await?;
+                }
+            }
         }
         tx.commit().await?;
         Ok(true)
@@ -574,23 +630,46 @@ impl Db {
         Ok(c.query_one("INSERT INTO jobs(meta,status,created_at) VALUES($1,'queued',$2) RETURNING id", &[meta, &now()]).await?.get(0))
     }
 
-    /// Several jobs at once, all or none, if the queue has room for them all.
+    /// Several jobs at once, all or none, if the queue has room for them all. A song that already
+    /// has a waiting or running job for the same playlist (or for none) is not queued twice: its
+    /// existing job's id comes back instead.
     pub async fn add_jobs(&self, metas: &[Value]) -> Res<Result<Vec<i64>, i64>> {
         let mut c = self.c().await?;
         let tx = c.transaction().await?;
         // one at a time through here, so two requests can't both see the same room
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&(LOCK_KEY + 1)]).await?;
+        let mut ids: Vec<Option<i64>> = Vec::with_capacity(metas.len());
+        for m in metas {
+            let existing = match m["video_id"].as_str() {
+                Some(v) => {
+                    let playlist = m["playlist_id"].as_i64().map(|p| p.to_string());
+                    tx.query_opt(
+                        "SELECT id FROM jobs WHERE status IN ('queued','running') AND meta->>'video_id'=$1
+                           AND (meta->>'playlist_id') IS NOT DISTINCT FROM $2 ORDER BY id LIMIT 1",
+                        &[&v, &playlist],
+                    )
+                    .await?
+                    .map(|r| r.get::<_, i64>(0))
+                }
+                None => None,
+            };
+            ids.push(existing);
+        }
+        let new = ids.iter().filter(|i| i.is_none()).count() as i64;
         let active: i64 = tx.query_one("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", &[]).await?.get(0);
         let room = MAX_QUEUED - active;
-        if metas.len() as i64 > room {
+        if new > room {
             return Ok(Err(room.max(0)));
         }
-        let mut ids = Vec::with_capacity(metas.len());
-        for m in metas {
-            ids.push(tx.query_one("INSERT INTO jobs(meta,status,created_at) VALUES($1,'queued',$2) RETURNING id", &[m, &now()]).await?.get(0));
+        let mut out = Vec::with_capacity(metas.len());
+        for (m, existing) in metas.iter().zip(ids) {
+            out.push(match existing {
+                Some(id) => id,
+                None => tx.query_one("INSERT INTO jobs(meta,status,created_at) VALUES($1,'queued',$2) RETURNING id", &[m, &now()]).await?.get(0),
+            });
         }
         tx.commit().await?;
-        Ok(Ok(ids))
+        Ok(Ok(out))
     }
 
     /// A song someone is listening to right now: its queued or running job (moved to the front of
@@ -682,9 +761,44 @@ impl Db {
     }
 }
 
+/// A position strictly between two neighbours' (None for none), or None when they are too close
+/// for one to fit (the caller renumbers).
+pub fn new_pos(lo: Option<f64>, hi: Option<f64>) -> Option<f64> {
+    let p = match (lo, hi) {
+        (None, None) => return Some(1.0),
+        (Some(l), None) => return Some(l + 1.0),
+        (None, Some(h)) => return Some(h - 1.0),
+        (Some(l), Some(h)) => (l + h) / 2.0,
+    };
+    let (l, h) = (lo.unwrap_or(0.0), hi.unwrap_or(0.0));
+    (h - l > 1e-9 && p > l && p < h).then_some(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positions_go_between_neighbours_until_they_are_too_close() {
+        assert_eq!(new_pos(None, None), Some(1.0));
+        assert_eq!(new_pos(Some(3.0), None), Some(4.0));
+        assert_eq!(new_pos(None, Some(1.0)), Some(0.0));
+        assert_eq!(new_pos(Some(1.0), Some(2.0)), Some(1.5));
+        assert_eq!(new_pos(Some(1.0), Some(1.0)), None);
+        let (mut l, h) = (1.0, 2.0);
+        let mut n = 0;
+        while let Some(p) = new_pos(Some(l), Some(h)) { l = p; n += 1; }
+        assert!(n > 20, "plenty of moves into one gap before a renumber ({n})");
+    }
+
+    #[test]
+    fn percent_escapes_and_a_question_mark_in_the_password() {
+        assert_eq!(pct_decode("C%3A%2Fx%20y%2"), "C:/x y%2");
+        let (cfg, ca, _) = parse_url("postgresql://u:p?w@h:5432/db?sslmode=require&sslrootcert=%2Fetc%2Fca.crt").unwrap();
+        assert_eq!(cfg.get_dbname(), Some("db"));
+        assert_eq!(cfg.get_password(), Some(b"p?w".as_slice()));
+        assert_eq!(ca.as_deref(), Some("/etc/ca.crt"));
+    }
 
     #[test]
     fn library_paths_are_stored_relative_and_resolved_back() {
@@ -727,6 +841,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_one_copy_holds_the_leader_lock() {
+        let Some((db, _held)) = test_db().await else { return };
+        // a key of its own: the live server's leader lock is database-wide
+        let key = LEADER_KEY + 1000;
+        let first = db.try_session_lock(key).await.unwrap();
+        assert!(first.is_some());
+        assert!(db.try_session_lock(key).await.unwrap().is_none(), "a second copy waits");
+        drop(first);
+        let mut again = None;
+        for _ in 0..50 {
+            again = db.try_session_lock(key).await.unwrap();
+            if again.is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(again.is_some(), "released when its connection closes");
+    }
+
+    #[tokio::test]
     async fn a_job_that_keeps_crashing_the_server_is_given_up() {
         let Some((db, _held)) = test_db().await else { return };
         let id = db.add_job(&json!({"kind": "song", "video_id": "dQw4w9WgXcQ"})).await.unwrap();
@@ -752,8 +884,9 @@ mod tests {
             duration: 3.5, path: path.clone(), cover: Some(cover.clone()), codec: "opus".into(), bitrate: None, sample_rate: Some(48000),
             size: 10, loudness: None, source: "youtube".into(), source_id: Some("yt:abc".into()), source_url: None,
         };
-        let a = db.insert_track(&t).await.unwrap();
-        let b = db.insert_track(&NewTrack { source_id: Some("yt:def".into()), path: path.replace("01", "02"), ..t }).await.unwrap();
+        let a = db.insert_track(&t).await.unwrap().unwrap();
+        assert_eq!(db.insert_track(&NewTrack { path: path.replace("01", "03"), ..t.clone() }).await.unwrap(), None, "same source: no second row");
+        let b = db.insert_track(&NewTrack { source_id: Some("yt:def".into()), path: path.replace("01", "02"), ..t }).await.unwrap().unwrap();
         let tr = db.track(a).await.unwrap().unwrap();
         assert_eq!(tr.path, path);
         assert_eq!(tr.cover_path.as_deref(), Some(cover.as_str()));
@@ -766,11 +899,20 @@ mod tests {
         assert!(db.move_entry(p, entries[1], Some(entries[0])).await.unwrap());
         let order: Vec<i64> = db.playlist_tracks(p).await.unwrap().iter().map(|v| v["id"].as_i64().unwrap()).collect();
         assert_eq!(order, vec![b, a]);
+        assert!(db.move_entry(p, entries[1], None).await.unwrap(), "to the end");
+        let order: Vec<i64> = db.playlist_tracks(p).await.unwrap().iter().map(|v| v["id"].as_i64().unwrap()).collect();
+        assert_eq!(order, vec![a, b]);
+        assert!(db.move_entry(p, entries[1], Some(entries[0])).await.unwrap(), "back to the front");
+        assert!(!db.move_entry(p, 999_999, None).await.unwrap(), "not in this playlist");
         let pl = db.playlists().await.unwrap();
         assert_eq!(pl[0]["count"], 2);
         assert_eq!(pl[0]["covers"], json!([b]), "one cover per distinct file, first by position");
 
-        db.set_like(a, true).await.unwrap();
+        db.edit_track(a, &TrackEdit { liked: Some(true), year: Some(2001), ..Default::default() }).await.unwrap();
+        let liked_at = db.track(a).await.unwrap().unwrap().liked_at;
+        db.edit_track(a, &TrackEdit { liked: Some(true), ..Default::default() }).await.unwrap();
+        let again = db.track(a).await.unwrap().unwrap();
+        assert_eq!((again.liked_at, again.year, again.title.as_str()), (liked_at, Some(2001), "x"), "a second like keeps the first time");
         db.set_guest_like(b, true).await.unwrap();
         assert!(db.track(a).await.unwrap().unwrap().liked);
         assert!(!db.track(b).await.unwrap().unwrap().liked, "a guest like leaves the owner's alone");
@@ -783,7 +925,13 @@ mod tests {
         assert_eq!(db.queued_index().await.unwrap().len(), 2);
         db.job_done(k, a).await.unwrap();
         assert_eq!(db.claim_job().await.unwrap().unwrap().0, j);
-        assert!(matches!(db.add_jobs(&vec![json!({}); (MAX_QUEUED + 1) as usize]).await.unwrap(), Err(_)));
+        assert!(db.add_jobs(&vec![json!({}); (MAX_QUEUED + 1) as usize]).await.unwrap().is_err());
+        // the same song again is the job already waiting, unless it is for another playlist
+        assert_eq!(db.add_jobs(&[json!({"kind": "song", "video_id": "aaaaaaaaaaa"})]).await.unwrap().unwrap(), vec![j]);
+        let other = db.add_jobs(&[json!({"kind": "song", "video_id": "aaaaaaaaaaa", "playlist_id": p})]).await.unwrap().unwrap();
+        assert_ne!(other, vec![j]);
+        db.requeue_job(j).await.unwrap();
+        assert_eq!(db.claim_job().await.unwrap().unwrap().0, j, "a job handed back on shutdown is first again");
 
         let gone = db.delete_track(a).await.unwrap().unwrap();
         assert_eq!(gone.path, path);

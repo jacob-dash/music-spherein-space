@@ -13,51 +13,95 @@ use tokio::process::Command;
 
 pub const WORKERS: usize = 2;
 
-pub fn spawn_workers(app: Arc<App>) {
-    for _ in 0..WORKERS {
-        let app = app.clone();
-        tokio::spawn(async move {
-            loop {
-                let job = match app.db.claim_job().await {
-                    Ok(j) => j,
-                    Err(e) => {
-                        log!("could not take a job: {e}");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        continue;
-                    }
-                };
-                match job {
-                    Some((id, meta)) => {
-                        let started = Instant::now();
-                        let r = match crate::disk_ok(&app) {
-                            Ok(()) => run(&app, id, &meta).await,
-                            Err(e) => Err(e),
-                        };
-                        // yt-dlp's and ffmpeg's messages can name folders on this PC; the error goes to /api/jobs.
-                        let r = r.map_err(|e| crate::scrub(&app, &e));
-                        let saved = match r {
-                            Ok(Outcome::Track(t)) => {
-                                log!("job {id} done in {:.1}s -> track {t}", started.elapsed().as_secs_f64());
-                                app.db.job_done(id, t).await
-                            }
-                            Ok(Outcome::Expanded(note)) => {
-                                let s = app.db.job_expanded(id, &note).await;
-                                app.notify.notify_waiters();
-                                s
-                            }
-                            Err(e) => {
-                                log!("job {id} failed: {e}");
-                                app.db.job_failed(id, &e).await
-                            }
-                        };
-                        if let Err(e) = saved { log!("job {id}: could not save its result: {e}"); }
-                    }
-                    None => {
-                        let _ = tokio::time::timeout(Duration::from_secs(30), app.notify.notified()).await;
-                    }
-                }
+/// Starts the download workers. They take jobs only while this copy holds the leader lock, and on
+/// shutdown (app.stop) a job in progress is stopped (its tools are killed) and handed back to the
+/// queue without counting the start.
+pub fn spawn_workers(app: Arc<App>) -> Vec<tokio::task::JoinHandle<()>> {
+    (0..WORKERS).map(|_| tokio::spawn(worker(app.clone()))).collect()
+}
+
+async fn worker(app: Arc<App>) {
+    let mut stop = app.stop.subscribe();
+    loop {
+        if *app.stop.borrow() {
+            return;
+        }
+        if !app.leader.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = crate::stopped(&mut stop) => return,
             }
-        });
+            continue;
+        }
+        let job = match app.db.claim_job().await {
+            Ok(j) => j,
+            Err(e) => {
+                log!("could not take a job: {e}");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = crate::stopped(&mut stop) => return,
+                }
+                continue;
+            }
+        };
+        let Some((id, meta)) = job else {
+            tokio::select! {
+                _ = tokio::time::timeout(Duration::from_secs(30), app.notify.notified()) => {}
+                _ = crate::stopped(&mut stop) => return,
+            }
+            continue;
+        };
+        let started = Instant::now();
+        let work = async {
+            match crate::disk_ok(&app) {
+                Ok(()) => run(&app, id, &meta).await,
+                Err(e) => Err(e),
+            }
+        };
+        let r = tokio::select! {
+            r = work => r,
+            _ = crate::stopped(&mut stop) => {
+                // the job's future is gone, so its yt-dlp/ffmpeg were killed (kill_on_drop)
+                match app.db.requeue_job(id).await {
+                    Ok(()) => log!("job {id} handed back to the queue (shutting down)"),
+                    Err(e) => log!("job {id}: could not hand it back ({e}); the next start puts it back"),
+                }
+                return;
+            }
+        };
+        // yt-dlp's and ffmpeg's messages can name folders on this PC; the error goes to /api/jobs.
+        let r = r.map_err(|e| crate::scrub(&app, &e));
+        match &r {
+            Ok(Outcome::Track(t)) => log!("job {id} done in {:.1}s -> track {t}", started.elapsed().as_secs_f64()),
+            Ok(Outcome::Expanded(_)) => {}
+            Err(e) => log!("job {id} failed: {e}"),
+        }
+        save_result(&app, id, &r).await;
+        if matches!(r, Ok(Outcome::Expanded(_))) {
+            app.notify.notify_waiters();
+        }
+    }
+}
+
+/// Records a job's result, retrying while the database is away: a job left "running" would hold a
+/// queue place until the next start.
+async fn save_result(app: &App, id: i64, r: &Result<Outcome, String>) {
+    let mut wait = Duration::from_secs(1);
+    for attempt in 1..=12 {
+        let saved = match r {
+            Ok(Outcome::Track(t)) => app.db.job_done(id, *t).await,
+            Ok(Outcome::Expanded(note)) => app.db.job_expanded(id, note).await,
+            Err(e) => app.db.job_failed(id, e).await,
+        };
+        match saved {
+            Ok(()) => return,
+            Err(e) if attempt == 12 => log!("job {id}: could not save its result, giving up until the next start: {e}"),
+            Err(e) => {
+                log!("job {id}: could not save its result ({e}); retrying in {}s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+        }
     }
 }
 
@@ -74,11 +118,19 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-/// A temporary file removed when this goes out of scope unless it was renamed away.
+/// A temporary file removed when this goes out of scope, unless kept.
 pub struct TempFile(pub PathBuf);
+impl TempFile {
+    /// The file stays (it was filled and is now in use).
+    pub fn keep(mut self) {
+        self.0 = PathBuf::new();
+    }
+}
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -100,20 +152,7 @@ pub async fn run_capped(mut cmd: Command, secs: u64, cap: usize) -> Result<std::
             let mut o = Vec::new();
             out.take(cap as u64 + 1).read_to_end(&mut o).await.map(|_| o)
         };
-        let read_err = async move {
-            let (mut e, mut buf) = (Vec::new(), [0u8; 8192]);
-            loop {
-                match err.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        e.extend_from_slice(&buf[..n]);
-                        if e.len() > 512 << 10 { e.drain(..e.len() - (256 << 10)); }
-                    }
-                }
-            }
-            e
-        };
-        let (o, e) = tokio::join!(read_out, read_err);
+        let (o, e) = tokio::join!(read_out, read_tail(&mut err));
         let o = o.map_err(|e| e.to_string())?;
         if o.len() > cap {
             return Err("the tool's output was too large".to_string());   // child is killed on drop
@@ -122,6 +161,23 @@ pub async fn run_capped(mut cmd: Command, secs: u64, cap: usize) -> Result<std::
         Ok(std::process::Output { status, stdout: o, stderr: e })
     };
     tokio::time::timeout(Duration::from_secs(secs), work).await.map_err(|_| format!("took longer than {secs} s"))?
+}
+
+/// Reads a pipe to its end (or the first error), keeping only the last 256-512 KiB.
+async fn read_tail(r: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
+    let (mut e, mut buf) = (Vec::new(), [0u8; 8192]);
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                e.extend_from_slice(&buf[..n]);
+                if e.len() > 512 << 10 {
+                    e.drain(..e.len() - (256 << 10));
+                }
+            }
+        }
+    }
+    e
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -226,9 +282,9 @@ async fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i6
         playlist = Some(app.db.create_playlist(&name).await.map_err(|e| e.to_string())?);
     }
     let album = s(probe, "title").and_then(|t| t.strip_prefix("Album - ").map(String::from));
-    let mut count = 0;
+    let mut metas = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if count >= limit { break; }
+        if metas.len() >= limit { break; }
         let url = s(e, "url").or_else(|| s(e, "webpage_url"));
         let Some(url) = url.filter(|u| crate::net::check_url(u).is_ok() && crate::net::check_source(u).is_ok()) else { continue };
         let mut m = json!({"kind": "url", "url": url, "title": s(e, "title"), "playlist_id": playlist});
@@ -241,9 +297,12 @@ async fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i6
                 }
             }
         }
-        app.db.add_job(&m).await.map_err(|e| e.to_string())?;
-        count += 1;
+        metas.push(m);
     }
+    // all or none, through the same room check as the API (another request may have filled the queue meanwhile)
+    let count = metas.len();
+    app.db.add_jobs(&metas).await.map_err(|e| e.to_string())?
+        .map_err(|room| format!("the download queue had room for only {room}; try again when it has emptied"))?;
     let left = entries.len().saturating_sub(count);
     Ok(Outcome::Expanded(if count == limit && left > 0 {
         format!("{count} tracks queued; the rest were left out (at most {limit} at a time)")
@@ -253,7 +312,7 @@ async fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i6
 }
 
 pub async fn ytdlp_json(app: &App, args: &[&str]) -> Result<Value, String> {
-    let mut cmd = Command::new(&app.paths.ytdlp);
+    let mut cmd = crate::tool(&app.paths.ytdlp);
     cmd.args(app.ytdlp_base()).args(args);
     let out = run_capped(cmd, 120, MAX_JSON).await.map_err(|e| format!("yt-dlp: {e}"))?;
     if !out.status.success() {
@@ -276,7 +335,7 @@ pub fn hide(_: &mut Command) {}
 
 async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<String>, meta: &Value, tmp: &Path) -> Result<i64, String> {
     // 1. download the best audio stream as-is
-    let mut cmd = Command::new(&app.paths.ytdlp);
+    let mut cmd = crate::tool(&app.paths.ytdlp);
     cmd.args(app.ytdlp_base())
         .args(["-f", "bestaudio[acodec=opus]/bestaudio[acodec=flac]/bestaudio/best", "--no-playlist", "--write-info-json",
             "--no-mtime", "--newline", "--progress", "--progress-template", "download:PROGRESS %(progress._percent_str)s",
@@ -291,39 +350,46 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
     hide(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("yt-dlp: {e}"))?;
     let mut stderr = child.stderr.take().unwrap();
-    let err_task = tokio::spawn(async move {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s).await;
-        s
-    });
+    // only the tail is kept, and it is read as bytes: a long or non-UTF-8 stderr can't stall the pipe
+    let err_task = tokio::spawn(async move { read_tail(&mut stderr).await });
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut file: Option<PathBuf> = None;
     let mut last = Instant::now();
-    let read = async {
-        while let Ok(Some(l)) = lines.next_line().await {
-            if let Some(p) = l.strip_prefix("PROGRESS ") {
-                if let Ok(x) = p.trim().trim_end_matches('%').trim().parse::<f64>() {
-                    if last.elapsed() > Duration::from_millis(700) {
-                        last = Instant::now();
-                        let _ = app.db.set_progress(id, (x / 100.0 * 0.85).min(0.85)).await;
+    let work = async {
+        loop {
+            match lines.next_line().await {
+                Ok(Some(l)) => {
+                    if let Some(p) = l.strip_prefix("PROGRESS ") {
+                        if let Ok(x) = p.trim().trim_end_matches('%').trim().parse::<f64>() {
+                            if last.elapsed() > Duration::from_millis(700) {
+                                last = Instant::now();
+                                let _ = app.db.set_progress(id, (x / 100.0 * 0.85).min(0.85)).await;
+                            }
+                        }
+                    } else if let Some(f) = l.strip_prefix("FILE ") {
+                        file = Some(PathBuf::from(f.trim()));
                     }
                 }
-            } else if let Some(f) = l.strip_prefix("FILE ") {
-                file = Some(PathBuf::from(f.trim()));
+                Ok(None) => break,
+                Err(_) => continue, // a line that is not UTF-8: skip it, keep reading
             }
         }
+        child.wait().await
     };
-    if tokio::time::timeout(Duration::from_secs(20 * 60), read).await.is_err() {
-        let _ = child.kill().await;
-        return Err("download took longer than 20 minutes".into());
-    }
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-    let stderr = err_task.await.unwrap_or_default();
+    let status = match tokio::time::timeout(Duration::from_secs(20 * 60), work).await {
+        Ok(s) => s.map_err(|e| e.to_string())?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("download took longer than 20 minutes".into());
+        }
+    };
+    let stderr = String::from_utf8_lossy(&err_task.await.unwrap_or_default()).into_owned();
     if !status.success() {
         return Err(last_error(&stderr));
     }
-    let src = file.filter(|f| f.exists()).ok_or("yt-dlp finished without a file")?;
-    let info: Value = std::fs::read(tmp.join("src.info.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    // yt-dlp names the file it wrote; it has to be one in this job's folder.
+    let src = file.filter(|f| inside(f, tmp)).ok_or("yt-dlp finished without a file")?;
+    let info: Value = tokio::fs::read(tmp.join("src.info.json")).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     set_progress(app, id, 0.88).await;
 
     // 2. what we have
@@ -375,13 +441,12 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
         Some(nr) => format!("{nr:02} {}", safe(&title, "Track")),
         None => safe(&if album.is_empty() && !artist.is_empty() { format!("{artist} - {title}") } else { title.clone() }, "Track"),
     };
-    let dest = unique(&dir, &stem, ext);
     let staged = tmp.join(format!("out.{ext}"));
     let mut tags: Vec<(String, String)> = vec![("title".into(), title.clone()), ("artist".into(), artist.clone()),
         ("album".into(), album.clone()), ("album_artist".into(), album_artist.clone()), ("comment".into(), src_url.clone())];
     if let Some(t) = track_no { tags.push(("track".into(), t.to_string())); }
     if let Some(y) = year { tags.push(("date".into(), y.to_string())); }
-    let mut ff = Command::new(&app.paths.ffmpeg);
+    let mut ff = crate::tool(&app.paths.ffmpeg);
     ff.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&src).args(["-map", "0:a:0", "-c", "copy", "-map_metadata", "-1"]);
     for (k, v) in &tags {
         if !v.is_empty() { ff.arg("-metadata").arg(format!("{k}={v}")); }
@@ -393,6 +458,10 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
     if !out.status.success() {
         return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("failed")));
     }
+    // The name is taken (an empty file made with create_new) before the move, so two jobs can
+    // never pick the same one; the placeholder goes again on every failure below.
+    let dest = reserve(&dir, &stem, ext).await?;
+    let placed = TempFile(dest.clone());
     move_file(&staged, &dest).await?;
     set_progress(app, id, 0.93).await;
 
@@ -409,6 +478,7 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
     // 6. loudness (EBU R128 integrated), measured once
     let loudness = loudness(app, &dest).await;
     let size = tokio::fs::metadata(&dest).await.map(|m| m.len() as i64).unwrap_or(0);
+    let single_cover = album.is_empty().then(|| dest.with_extension("jpg"));
     let t = db::NewTrack {
         title, artist, album, album_artist, track_no, year,
         duration: if probe.duration > 0.0 { probe.duration } else { info["duration"].as_f64().unwrap_or(0.0) },
@@ -418,13 +488,36 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
         source: s(&info, "extractor_key").unwrap_or_else(|| "upload".into()).to_lowercase(),
         source_id, source_url: Some(src_url),
     };
-    let r = app.db.insert_track(&t).await;
-    match r {
-        Ok(id) => Ok(id),
-        Err(e) => {
-            let _ = std::fs::remove_file(&dest);
-            Err(e.to_string())
+    let source_id = t.source_id.clone();
+    // In a task of its own that owns the file guard: if this job is stopped (shutdown) while the
+    // insert is in flight, the row and the file still end up together, both kept or both gone.
+    let db_app = app.clone();
+    let stored = tokio::spawn(async move {
+        let r = db_app.db.insert_track(&t).await;
+        if matches!(r, Ok(Some(_))) {
+            placed.keep();
         }
+        r // otherwise `placed` drops here and the copy goes
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match stored.map_err(|e| e.to_string())? {
+        Some(id) => Ok(id),
+        None => {
+            // Another job stored this source meanwhile: use its track; this copy (our own file,
+            // never the other one's) is already gone.
+            if let Some(c) = single_cover { let _ = tokio::fs::remove_file(c).await; }
+            let sid = source_id.unwrap_or_default();
+            app.db.track_by_source(&sid).await.map_err(|e| e.to_string())?.map(|t| t.id).ok_or_else(|| "the track vanished while saving".to_string())
+        }
+    }
+}
+
+/// Whether `f` is inside `dir` (both resolved: no `..` or link gets out).
+fn inside(f: &Path, dir: &Path) -> bool {
+    match (std::fs::canonicalize(f), std::fs::canonicalize(dir)) {
+        (Ok(f), Ok(d)) => f.starts_with(d) && f.is_file(),
+        _ => false,
     }
 }
 
@@ -476,7 +569,7 @@ pub struct Probe {
 }
 
 pub async fn ffprobe(app: &App, f: &Path) -> Result<Probe, String> {
-    let mut c = Command::new(&app.paths.ffprobe);
+    let mut c = crate::tool(&app.paths.ffprobe);
     // The file is untrusted (an upload, or whatever a link served). ffprobe may read this one
     // file and nothing over the network, and only real audio containers are accepted: playlist
     // formats (HLS, concat, SDP...) make ffmpeg open other files and addresses they name.
@@ -513,7 +606,7 @@ pub async fn ffprobe(app: &App, f: &Path) -> Result<Probe, String> {
 }
 
 pub async fn loudness(app: &App, f: &Path) -> Option<f64> {
-    let mut c = Command::new(&app.paths.ffmpeg);
+    let mut c = crate::tool(&app.paths.ffmpeg);
     c.args(["-nostdin", "-hide_banner", "-nostats", "-protocol_whitelist", "file", "-i"]).arg(f).args(["-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]);
     let out = run_capped(c, 300, 1 << 20).await.ok()?;
     let err = String::from_utf8_lossy(&out.stderr);
@@ -528,16 +621,9 @@ pub async fn save_cover(app: &App, url: &str, dest: &Path, tmp: &Path) -> bool {
     // client also refuses private addresses on lookup and on redirects), at most 20 MB, and it
     // has to be an image before ffmpeg sees it.
     if crate::net::check_url(url).is_err() { return false; }
-    let Ok(mut r) = app.http.get(url).timeout(Duration::from_secs(30)).send().await else { return false };
+    let Ok(r) = app.http.get(url).timeout(Duration::from_secs(30)).send().await else { return false };
     if !r.status().is_success() { return false; }
-    let mut bytes: Vec<u8> = Vec::new();
-    loop {
-        match r.chunk().await {
-            Ok(Some(c)) if bytes.len() + c.len() <= 20 << 20 => bytes.extend_from_slice(&c),
-            Ok(None) => break,
-            _ => return false,
-        }
-    }
+    let Ok(bytes) = crate::net::body_capped(r, 20 << 20).await else { return false };
     let image = bytes.starts_with(&[0xff, 0xd8, 0xff]) || bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"GIF8")
         || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()));
     if !image { return false; }
@@ -546,12 +632,18 @@ pub async fn save_cover(app: &App, url: &str, dest: &Path, tmp: &Path) -> bool {
     encode_cover(app, &raw, dest).await
 }
 
+/// Encodes beside `dest` and renames into place, so two jobs for one album never leave a
+/// half-written cover.jpg.
 pub async fn encode_cover(app: &App, src: &Path, dest: &Path) -> bool {
-    let mut c = Command::new(&app.paths.ffmpeg);
+    let part = TempFile(dest.with_extension(format!("{}.part.jpg", crate::seq())));
+    let mut c = crate::tool(&app.paths.ffmpeg);
     c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(src)
         .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale='min(1200,iw)':-2:flags=lanczos", "-q:v", "2", "-update", "1"])
-        .arg(dest);
-    matches!(run_capped(c, 60, 1 << 20).await, Ok(o) if o.status.success()) && dest.exists()
+        .arg(&part.0);
+    if !matches!(run_capped(c, 60, 1 << 20).await, Ok(o) if o.status.success()) {
+        return false;
+    }
+    tokio::fs::rename(&part.0, dest).await.is_ok() && dest.exists()
 }
 
 /// File-system-safe name for Windows (no reserved characters or device names, no trailing dot).
@@ -599,18 +691,38 @@ pub fn album_dir(root: &Path, artist: &str, album: &str) -> PathBuf {
     root.join(cut(&a, "Unknown Artist")).join(cut(&b, "Singles"))
 }
 
-/// A free file name in `dir`, the stem shortened so the whole path stays under MAX_PATH.
-pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+/// `stem` shortened so a file in `dir` stays under MAX_PATH, and never a device name.
+fn fit_stem(dir: &Path, stem: &str, ext: &str) -> String {
     let room = MAX_PATH.saturating_sub(dir.to_string_lossy().chars().count() + 1 + ext.len() + 1 + 6);   // 6: " (999)"
-    let mut stem: String = stem.chars().take(room.max(8)).collect::<String>().trim_end_matches(['.', ' ']).to_string();
-    if stem.is_empty() || reserved(&stem) { stem = "Track".into(); }
-    let mut p = dir.join(format!("{stem}.{ext}"));
-    let mut i = 2;
-    while p.exists() {
-        p = dir.join(format!("{stem} ({i}).{ext}"));
-        i += 1;
+    let stem: String = stem.chars().take(room.max(8)).collect::<String>().trim_end_matches(['.', ' ']).to_string();
+    if stem.is_empty() || reserved(&stem) { "Track".into() } else { stem }
+}
+
+/// The n-th candidate name: "stem.ext", then "stem (2).ext", ...
+fn candidate(dir: &Path, stem: &str, ext: &str, n: usize) -> PathBuf {
+    if n < 2 { dir.join(format!("{stem}.{ext}")) } else { dir.join(format!("{stem} ({n}).{ext}")) }
+}
+
+/// A free file name in `dir`, the stem shortened so the whole path stays under MAX_PATH (not taken: see `reserve`).
+#[cfg(test)]
+pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let stem = fit_stem(dir, stem, ext);
+    (1..).map(|n| candidate(dir, &stem, ext, n)).find(|p| !p.exists()).unwrap()
+}
+
+/// Like `unique`, but the name is taken: an empty file is created with create_new, which only one
+/// caller can win, so concurrent jobs and uploads always end up with different files.
+pub async fn reserve(dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
+    let stem = fit_stem(dir, stem, ext);
+    for n in 1..10_000 {
+        let p = candidate(dir, &stem, ext, n);
+        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&p).await {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("saving the file: {e}")),
+        }
     }
-    p
+    Err("no free file name in that album folder".into())
 }
 
 #[cfg(test)]
@@ -642,7 +754,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_reservations_never_get_the_same_name() {
+        let d = std::env::temp_dir().join(format!("sphere-music-reserve-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = tokio::join!(reserve(&d, "Song", "opus"), reserve(&d, "Song", "opus"));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_ne!(a, b);
+        assert!(a.exists() && b.exists());
+        assert_eq!(reserve(&d, "Song", "opus").await.unwrap(), d.join("Song (3).opus"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
     async fn a_tool_that_runs_too_long_is_stopped() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Command::new("cmd");
         c.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
         let t = Instant::now();
@@ -652,6 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn too_much_output_is_refused() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Command::new("cmd");
         c.args(["/C", "for /L %i in (1,1,5000) do @echo 0123456789012345678901234567890123456789"]);
         let r = run_capped(c, 20, 1000).await;

@@ -43,19 +43,50 @@ macro_rules! log {
     ($($t:tt)*) => { $crate::log_line(&format!($($t)*)) };
 }
 
-static LOG: std::sync::OnceLock<Mutex<std::fs::File>> = std::sync::OnceLock::new();
-/// Appends to %LOCALAPPDATA%\sphere-music\server.log (there is no console in release builds).
+/// The log: one file per UTC day (server-YYYY-MM-DD.log in the data folder), the last LOG_DAYS kept.
+struct LogFiles {
+    dir: PathBuf,
+    day: String,
+    file: Option<std::fs::File>,
+}
+const LOG_DAYS: i64 = 14;
+static LOG: std::sync::OnceLock<Mutex<LogFiles>> = std::sync::OnceLock::new();
+/// Appends to the day's log file (there is no console in release builds), or stdout without one.
 pub fn log_line(msg: &str) {
-    let line = format!("{} {}
-", stamp(), msg);
-    match LOG.get() {
-        Some(f) => { use std::io::Write; let _ = f.lock().map(|mut f| f.write_all(line.as_bytes())); }
-        None => print!("{line}"),
+    let now = stamp();
+    let line = format!("{now} {msg}\n");
+    let Some(log) = LOG.get() else {
+        print!("{line}");
+        return;
+    };
+    use std::io::Write;
+    let Ok(mut l) = log.lock() else { return };
+    if l.day != now[..10] {
+        l.day = now[..10].to_string();
+        let name = format!("server-{}.log", l.day);
+        l.file = std::fs::OpenOptions::new().create(true).append(true).open(l.dir.join(name)).ok();
+        prune_logs(&l.dir);
+    }
+    if let Some(f) = l.file.as_mut() {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+fn prune_logs(dir: &Path) {
+    let cutoff = format!("server-{}.log", &stamp_at(db::now() - LOG_DAYS * 86400)[..10]);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // server-YYYY-MM-DD.log names sort by date
+        if name.len() == "server-0000-00-00.log".len() && name.starts_with("server-") && name.ends_with(".log") && name < cutoff {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
 pub fn stamp() -> String {
-    let t = db::now();
+    stamp_at(db::now())
+}
+
+pub fn stamp_at(t: i64) -> String {
     let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
     // civil-from-days (Howard Hinnant)
     let z = days + 719468;
@@ -92,6 +123,12 @@ pub struct App {
     pub ytdlp_version: RwLock<String>,
     /// net.rs proxy every yt-dlp request goes through
     pub proxy_port: u16,
+    /// this copy holds the leader lock: it runs the downloads
+    pub leader: AtomicBool,
+    /// true once the server is shutting down (SIGTERM, Ctrl-C)
+    pub stop: tokio::sync::watch::Sender<bool>,
+    /// the download workers, waited for on shutdown
+    pub workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl App {
@@ -111,6 +148,24 @@ impl App {
         v.push(self.paths.ffmpeg.to_string_lossy().into_owned());
         v
     }
+}
+
+/// Environment variables an outside tool may see. Everything else this server holds (DATABASE_URL,
+/// MUSIC_LOCAL_TOKEN, PG*, proxies...) stays out of yt-dlp, ffmpeg and the JS runtime yt-dlp starts.
+const TOOL_ENV: &[&str] = &["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL",
+    "LC_CTYPE", "TZ"];
+
+/// A command for an outside tool, started with a clean environment (TOOL_ENV only).
+pub fn tool(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(program);
+    c.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(|k| TOOL_ENV.iter().any(|x| x.eq_ignore_ascii_case(k))) {
+            c.env(k, v);
+        }
+    }
+    c
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -221,13 +276,12 @@ fn database_url() -> Option<String> {
     text.lines().find_map(|l| l.trim().strip_prefix("DATABASE_URL=").map(|v| v.trim().to_string()))
 }
 
-/// Connects (retrying until the database answers), applies the migrations, puts interrupted jobs
-/// back in the queue, then starts the download workers. Until then /healthz answers 503.
+/// Connects (retrying until the database answers) and applies the migrations; until then /healthz
+/// answers 503. Then `lead` takes over.
 async fn bring_up_database(app: Arc<App>) {
     let mut wait = Duration::from_secs(1);
     loop {
-        let r = async { app.db.migrate().await?; app.db.requeue_interrupted().await }.await;
-        match r {
+        match app.db.migrate().await {
             Ok(()) => break,
             Err(e) => {
                 log!("database not ready ({e}); retrying in {}s", wait.as_secs());
@@ -238,7 +292,101 @@ async fn bring_up_database(app: Arc<App>) {
     }
     app.ready.store(true, Ordering::Relaxed);
     log!("database ready");
-    download::spawn_workers(app.clone());
+    lead(app).await;
+}
+
+/// Holds the leader lock while it can. The first time this copy gets it: jobs the last leader left
+/// "running" go back in the queue, its leftover job folders go, and the workers start. Without the
+/// lock (another copy has it) the site still answers; only downloads wait.
+async fn lead(app: Arc<App>) {
+    let mut stop = app.stop.subscribe();
+    let (mut first, mut said_waiting) = (true, false);
+    loop {
+        match app.db.try_leader().await {
+            Ok(Some(conn)) => {
+                if first {
+                    let mut wait = Duration::from_secs(1);
+                    while let Err(e) = app.db.requeue_interrupted().await {
+                        log!("could not put interrupted jobs back ({e}); retrying");
+                        tokio::time::sleep(wait).await;
+                        wait = (wait * 2).min(Duration::from_secs(30));
+                    }
+                    clean_tmp(&app.paths.tmp);
+                    *app.workers.lock().unwrap() = download::spawn_workers(app.clone());
+                    first = false;
+                }
+                app.leader.store(true, Ordering::Relaxed);
+                said_waiting = false;
+                log!("holding the leader lock: this copy runs the downloads");
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                        _ = crate::stopped(&mut stop) => return,
+                    }
+                    let alive = tokio::time::timeout(Duration::from_secs(5), conn.simple_query("SELECT 1")).await;
+                    if !matches!(alive, Ok(Ok(_))) {
+                        break;
+                    }
+                }
+                app.leader.store(false, Ordering::Relaxed);
+                log!("lost the leader lock (database connection dropped); downloads wait until it is back");
+            }
+            Ok(None) => {
+                if !said_waiting {
+                    log!("another copy holds the leader lock; downloads wait here until it lets go");
+                    said_waiting = true;
+                }
+            }
+            Err(e) => log!("leader lock: {e}"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = crate::stopped(&mut stop) => return,
+        }
+    }
+}
+
+/// The leader's start: job folders belong to it (every job is queued again), uploads only once
+/// they are old enough that no other copy can still be writing them.
+fn clean_tmp(tmp: &Path) {
+    let now = std::time::SystemTime::now();
+    for e in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = e.metadata().and_then(|m| m.modified()).ok()
+            .is_some_and(|t| now.duration_since(t).unwrap_or_default() > Duration::from_secs(6 * 3600));
+        if name.starts_with("job-") || old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Resolves once the server is shutting down (the guard `wait_for` hands back is dropped in here,
+/// so callers can select on this from Send futures).
+pub async fn stopped(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|s| *s).await;
+}
+
+/// SIGTERM (Kubernetes, tini) or Ctrl-C.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -293,9 +441,7 @@ async fn main() {
     }
     // SPHERE_MUSIC_LOG=stdout (containers): no log file, the runtime keeps stdout.
     if std::env::var("SPHERE_MUSIC_LOG").as_deref() != Ok("stdout") {
-        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(paths.data.join("server.log")) {
-            let _ = LOG.set(Mutex::new(f));
-        }
+        let _ = LOG.set(Mutex::new(LogFiles { dir: paths.data.clone(), day: String::new(), file: None }));
     }
     std::panic::set_hook(Box::new(|p| log_line(&format!("panic: {p}"))));
     let _ = LOCAL_TOKEN.set(local_token(&paths.data));
@@ -312,8 +458,6 @@ async fn main() {
             Err(e) => log!("could not copy yt-dlp from {seed}: {e}"),
         }
     }
-    let _ = std::fs::remove_dir_all(&paths.tmp);
-    let _ = std::fs::create_dir_all(&paths.tmp);
     trim_cache(&paths.cache, CACHE_MAX);
     let http = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -325,7 +469,8 @@ async fn main() {
         .unwrap();
     let proxy_port = net::start_proxy().await.expect("starting the download proxy");
     let app = Arc::new(App { db: database, ready: AtomicBool::new(false), http, paths, notify: tokio::sync::Notify::new(),
-        ytdlp_version: RwLock::new(String::new()), proxy_port });
+        ytdlp_version: RwLock::new(String::new()), proxy_port, leader: AtomicBool::new(false),
+        stop: tokio::sync::watch::channel(false).0, workers: Mutex::new(Vec::new()) });
     log!("library {} | data {} | ffmpeg {} | ffprobe {} | js {:?}", app.paths.library.display(), app.paths.data.display(),
         app.paths.ffmpeg.display(), app.paths.ffprobe.display(), app.paths.js_runtime);
 
@@ -360,6 +505,8 @@ async fn main() {
         .route("/{file}", get(|UrlPath(f): UrlPath<String>| async move { asset(&f) }))
         .layer(middleware::from_fn(guard))
         .layer(middleware::from_fn(deadline))
+        // outermost: every answer gets them, refusals and time-outs included
+        .layer(middleware::from_fn(security_headers))
         .with_state(app.clone());
 
     let port = std::env::var("SPHERE_MUSIC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT);
@@ -367,7 +514,22 @@ async fn main() {
     let bind = std::env::var("SPHERE_MUSIC_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await.expect("the port is taken");
     log!("listening on http://{bind}:{port}");
-    serve(listener, router).await;
+    serve(listener, router, stop_signal()).await;
+
+    // Shutting down: no new connections; a running download is stopped and handed back to the
+    // queue (not counted as a failed start), within the pod's grace period.
+    log!("shutting down");
+    let _ = app.stop.send(true);
+    let workers = std::mem::take(&mut *app.workers.lock().unwrap());
+    let all = async {
+        for w in workers {
+            let _ = w.await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(10), all).await.is_err() {
+        log!("the workers did not finish within 10 s; the next start puts their jobs back");
+    }
+    log!("stopped");
 }
 
 // ------------------------------------------------------------ timeouts ----
@@ -379,18 +541,31 @@ const HEADER_READ: Duration = Duration::from_secs(30);
 // a long download or a slow upload body is never cut by it.
 const RESPONSE_START: Duration = Duration::from_secs(120);
 
-async fn serve(listener: tokio::net::TcpListener, router: Router) {
+/// Connections open at once, at most (the gateway keeps far fewer; this only bounds a flood).
+const MAX_CONNECTIONS: usize = 512;
+
+async fn serve(listener: tokio::net::TcpListener, router: Router, stop: impl std::future::Future<Output = ()>) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    tokio::pin!(stop);
     loop {
-        let (sock, peer) = match listener.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                log!("accept failed: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
+        let slot = tokio::select! {
+            s = slots.clone().acquire_owned() => s.expect("the semaphore is never closed"),
+            _ = &mut stop => return,
+        };
+        let (sock, peer) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                Err(e) => {
+                    log!("accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            _ = &mut stop => return,
         };
         let router = router.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             // Which address the connection came from: only a loopback peer can be "this PC" (see signed_in).
             let peer = Peer(peer.ip().is_loopback());
             let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
@@ -439,6 +614,8 @@ pub struct Who {
     pub login: String,
     pub guest: bool,
     pub local: bool,
+    /// an api.spherein.space key acting for the owner (amr "api"): it may only read
+    pub api: bool,
 }
 
 /// Whether the connection came from a loopback address (set per connection in serve()).
@@ -455,13 +632,43 @@ fn local_token(data: &Path) -> String {
     let f = data.join("local-token.txt");
     if let Ok(s) = std::fs::read_to_string(&f) {
         let s = s.trim().to_string();
-        if s.len() >= 32 && s.chars().all(|c| c.is_ascii_hexdigit()) { return s; }
+        if s.len() >= 32 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+            owner_only(&f); // a file made before this check existed
+            return s;
+        }
     }
     let mut b = [0u8; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("no system randomness");
     let s: String = b.iter().map(|x| format!("{x:02x}")).collect();
     if let Err(e) = std::fs::write(&f, &s) { log!("could not write local-token.txt: {e}"); }
+    owner_only(&f);
     s
+}
+
+/// Makes a secret file readable by this account only (mode 600 / an ACL with just the owner).
+fn owner_only(f: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)) {
+            log!("could not restrict {}: {e}", f.display());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+            (_, Ok(u)) => u,
+            _ => return,
+        };
+        let ok = std::process::Command::new("icacls").arg(f).args(["/inheritance:r", "/grant:r"]).arg(format!("{user}:F"))
+            .creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().is_ok_and(|s| s.success());
+        if !ok {
+            log!("could not restrict {} to this account (icacls)", f.display());
+        }
+    }
 }
 fn local_token_ok(headers: &HeaderMap) -> bool {
     let (Some(want), Some(got)) = (LOCAL_TOKEN.get(), headers.get("x-music-token").and_then(|v| v.to_str().ok())) else { return false };
@@ -514,7 +721,7 @@ fn signed_in(headers: &HeaderMap, peer: Peer) -> Option<Who> {
         // proxy carries one of these and is never trusted on the Host name alone.
         let relayed = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "cf-ray", "via"]
             .iter().any(|h| headers.contains_key(*h));
-        return (!relayed && !from_another_site(headers)).then(|| Who { login: "local".into(), guest: false, local: true });
+        return (!relayed && !from_another_site(headers)).then(|| Who { login: "local".into(), guest: false, local: true, api: false });
     }
     if host != HOST {
         return None;
@@ -527,7 +734,8 @@ fn signed_in(headers: &HeaderMap, peer: Peer) -> Option<Who> {
     }
     let login = p["login"].as_str().unwrap_or_default().to_string();
     let guest = login == "guest" || sphere_auth::is_guest(&p);
-    Some(Who { login, guest, local: false })
+    let api = p["amr"].as_array().is_some_and(|a| a.iter().any(|m| m.as_str() == Some("api")));
+    Some(Who { login, guest, local: false, api })
 }
 
 /// A track as a guest sees it: none of the owner's listening data (plays, last played, likes); `liked` is the
@@ -575,7 +783,14 @@ async fn guard(mut req: Request, next: Next) -> Response {
             if w.guest && !guest_may(req.method(), &path) {
                 return forbidden("guest links can listen and like songs, nothing else");
             }
+            if w.api {
+                return forbidden("API keys can only read");
+            }
         }
+    } else if who.as_ref().is_some_and(|w| w.guest) && (path == "/api/search" || path.starts_with("/api/album/")) && !guest_lookup_allowed() {
+        // Each of these is a request to YouTube Music from this PC's address: guests share a small budget.
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60"), (header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error": "too many searches from guest links; wait a minute"}))).into_response();
     } else if who.as_ref().is_some_and(|w| w.guest) && (path == "/api/jobs" || path.starts_with("/api/jobs/")) {
         // Download history names sources and links: the owner's alone.
         return forbidden("guest links can listen and like songs, nothing else");
@@ -586,6 +801,23 @@ async fn guard(mut req: Request, next: Next) -> Response {
     if let Some(w) = who {
         req.extensions_mut().insert(w);
     }
+    next.run(req).await
+}
+
+/// Searches and album pages guest links may open per minute, all guests together.
+const GUEST_LOOKUPS_PER_MIN: u32 = 30;
+fn guest_lookup_allowed() -> bool {
+    static WINDOW: Mutex<(i64, u32)> = Mutex::new((0, 0));
+    let minute = db::now() / 60;
+    let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if w.0 != minute {
+        *w = (minute, 0);
+    }
+    w.1 += 1;
+    w.1 <= GUEST_LOOKUPS_PER_MIN
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
@@ -668,7 +900,7 @@ fn bad(msg: impl Into<String>) -> Response {
 fn ise(e: impl std::fmt::Display) -> Response {
     // The details (paths, SQL) go to the log, not to the browser.
     log!("internal error: {e}");
-    err(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong on the server (see server.log)")
+    err(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong on the server (see the server log)")
 }
 fn ok(v: Value) -> R {
     Ok(Json(v).into_response())
@@ -736,32 +968,42 @@ async fn track_patch(State(app): State<Arc<App>>, Extension(who): Extension<Who>
         guest_view(&mut v, &app.db.guest_likes().await.map_err(ise)?);
         return ok(v);
     }
-    if let Some(l) = p.liked {
-        app.db.set_like(id, l).await.map_err(ise)?;
+    // The same limits as a download's fields; everything is checked before anything is written.
+    let text = |v: &Option<String>| v.as_ref().map(|v| v.trim().chars().take(300).collect::<String>());
+    let edit = db::TrackEdit {
+        liked: p.liked,
+        title: text(&p.title),
+        artist: text(&p.artist),
+        album: text(&p.album),
+        album_artist: text(&p.album_artist),
+        track_no: p.track_no,
+        year: p.year,
+    };
+    if edit.title.as_deref().is_some_and(str::is_empty) {
+        return Err(bad("title can't be empty"));
     }
-    for (col, v) in [("title", &p.title), ("artist", &p.artist), ("album", &p.album), ("album_artist", &p.album_artist)] {
-        if let Some(v) = v {
-            if col == "title" && v.trim().is_empty() { return Err(bad("title can't be empty")); }
-            app.db.set_text(id, col, &v.trim().chars().take(300).collect::<String>()).await.map_err(ise)?;
-        }
+    if edit.track_no.is_some_and(|n| !(0..1000).contains(&n)) {
+        return Err(bad("track number must be 0-999"));
     }
-    if let Some(n) = p.track_no { app.db.set_track_no(id, n).await.map_err(ise)?; }
-    if let Some(y) = p.year { app.db.set_year(id, y).await.map_err(ise)?; }
+    if edit.year.is_some_and(|y| !(0..10000).contains(&y)) {
+        return Err(bad("year must be 0-9999"));
+    }
+    app.db.edit_track(id, &edit).await.map_err(ise)?;
     ok(json!(app.db.track(id).await.map_err(ise)?))
 }
 
 async fn track_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
     let t = app.db.delete_track(id).await.map_err(ise)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such track"))?;
     let file = PathBuf::from(&t.path);
-    let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_file(app.paths.cache.join(format!("{id}.m4a")));
+    let _ = tokio::fs::remove_file(&file).await;
+    let _ = tokio::fs::remove_file(app.paths.cache.join(format!("{id}.m4a"))).await;
     if let Some(cv) = &t.cover_path {
-        if !app.db.cover_in_use(cv).await.unwrap_or(true) { let _ = std::fs::remove_file(cv); }
+        if !app.db.cover_in_use(cv).await.unwrap_or(true) { let _ = tokio::fs::remove_file(cv).await; }
     }
     // Tidy empty album / artist folders, never the library root.
     let mut dir = file.parent().map(Path::to_path_buf);
     while let Some(d) = dir {
-        if !d.starts_with(&app.paths.library) || d == app.paths.library || std::fs::remove_dir(&d).is_err() { break; }
+        if !d.starts_with(&app.paths.library) || d == app.paths.library || tokio::fs::remove_dir(&d).await.is_err() { break; }
         dir = d.parent().map(Path::to_path_buf);
     }
     ok(json!({"ok": true}))
@@ -871,8 +1113,17 @@ async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     net::check_source(&url).map_err(bad)?;
     net::check_public(&url).await.map_err(bad)?;
     queue_room(&app, 1).await?;
-    if let Some((kind, id)) = spotify::parse(&url) {
-        let list = spotify::fetch(&app.http, &kind, &id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let list = if let Some((kind, id)) = spotify::parse(&url) {
+        Some(spotify::fetch(&app.http, &kind, &id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?)
+    } else if let Some((kind, id)) = deezer::parse(&url) {
+        Some(deezer::fetch_list(&app.http, &kind, &id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?)
+    } else if deezer::is_deezer(&url) {
+        return Err(bad("open that Deezer link in a browser and paste the full deezer.com/track, /album or /playlist address"));
+    } else {
+        None
+    };
+    // A Spotify or Deezer list: each track is matched on YouTube Music.
+    if let Some(list) = list {
         queue_room(&app, list.tracks.len()).await?;
         let mut playlist = b["playlist_id"].as_i64();
         if playlist.is_none() && b["new_playlist"].as_bool() == Some(true) && list.kind != "track" {
@@ -986,13 +1237,15 @@ async fn playlist_move(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, J
 // --------------------------------------------------------------- uploads ----
 // Local files (FLAC, ALAC, WAV, MP3...) are kept byte-for-byte; only indexed.
 const MAX_FILE: u64 = 2 << 30;
+/// An upload whose body stalls this long is dropped (the gateway has its own limit too).
+const BODY_IDLE: Duration = Duration::from_secs(120);
 async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
     let mut added = Vec::new();
     let mut errors = Vec::new();
-    let playlist: Option<i64> = None;
     let full = |e: String| err(StatusCode::INSUFFICIENT_STORAGE, e);
+    let idle = || err(StatusCode::REQUEST_TIMEOUT, "the upload stalled");
     disk_ok(&app).map_err(full)?;
-    while let Some(mut field) = mp.next_field().await.map_err(|e| bad(e.to_string()))? {
+    while let Some(mut field) = tokio::time::timeout(BODY_IDLE, mp.next_field()).await.map_err(|_| idle())?.map_err(|e| bad(e.to_string()))? {
         let name = field.file_name().unwrap_or("upload").to_string();
         let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         if !["flac", "mp3", "m4a", "opus", "ogg", "wav", "aac", "aiff", "aif", "wv", "ape", "webm", "mka"].contains(&ext.as_str()) {
@@ -1008,10 +1261,13 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
         let mut hash = Sha256::new();
         let mut size: u64 = 0;
         let mut checked: u64 = 0;
-        while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.to_string()))? {
+        let mut too_big = false;
+        while let Some(chunk) = tokio::time::timeout(BODY_IDLE, field.chunk()).await.map_err(|_| idle())?.map_err(|e| bad(e.to_string()))? {
             size += chunk.len() as u64;
             if size > MAX_FILE {
-                return Err(bad(format!("{name}: larger than 2 GB")));
+                // read past the rest of this file without keeping it; the others still count
+                too_big = true;
+                continue;
             }
             if size - checked > 64 << 20 {
                 checked = size;
@@ -1022,19 +1278,22 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
         }
         f.flush().await.map_err(ise)?;
         drop(f);
+        if too_big {
+            errors.push(format!("{name}: larger than 2 GB"));
+            continue;
+        }
         let sid = format!("sha256:{}", hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let r = store_upload(&app, &tmp, &name, &ext, &sid, &dir.0).await;
+        let r = store_upload(&app, &tmp, &name, &ext, &sid).await;
         drop(dir);
         match r {
             Ok(id) => added.push(id),
             Err(e) => errors.push(scrub(&app, &format!("{name}: {e}"))),
         }
     }
-    if let Some(p) = playlist { let _ = app.db.add_to_playlist(p, &added).await; }
     ok(json!({"added": added, "errors": errors}))
 }
 
-async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str, dir: &Path) -> Result<i64, String> {
+async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str) -> Result<i64, String> {
     if let Some(t) = app.db.track_by_source(sid).await.map_err(|e| e.to_string())? {
         return Ok(t.id);
     }
@@ -1053,16 +1312,15 @@ async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str, d
         Some(n) => format!("{n:02} {}", download::safe(&title, "Track")),
         None => download::safe(&stem, "Track"),
     };
-    let dest = download::unique(&folder, &file_stem, ext);
+    // the name is taken before the move, so two uploads at once never share a file
+    let dest = download::reserve(&folder, &file_stem, ext).await?;
+    let placed = download::TempFile(dest.clone());
     download::move_file(tmp, &dest).await?;
     let cover_path = if album.is_empty() { dest.with_extension("jpg") } else { folder.join("cover.jpg") };
-    let cover = if cover_path.exists() {
-        Some(cover_path)
-    } else if p.has_picture && download::encode_cover(app, &dest, &cover_path).await {
+    let cover = if cover_path.exists() || (p.has_picture && download::encode_cover(app, &dest, &cover_path).await) {
         Some(cover_path)
     } else {
-        let side = ["cover.jpg", "folder.jpg", "cover.png"].iter().map(|n| dir.join(n)).find(|p| p.exists());
-        side.map(|_| cover_path).filter(|c| c.exists())
+        None
     };
     let loudness = download::loudness(app, &dest).await;
     let size = tokio::fs::metadata(&dest).await.map(|m| m.len() as i64).unwrap_or(0);
@@ -1072,8 +1330,14 @@ async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str, d
         codec: p.codec, bitrate: p.bitrate, sample_rate: p.sample_rate, size, loudness,
         source: "upload".into(), source_id: Some(sid.to_string()), source_url: None,
     };
-    let r = app.db.insert_track(&t).await;
-    r.map_err(|e| { let _ = std::fs::remove_file(&dest); e.to_string() })
+    match app.db.insert_track(&t).await.map_err(|e| e.to_string())? {
+        Some(id) => {
+            placed.keep();
+            Ok(id)
+        }
+        // the same file was uploaded twice at once: the other copy won, this one goes
+        None => app.db.track_by_source(sid).await.map_err(|e| e.to_string())?.map(|t| t.id).ok_or_else(|| "the track vanished while saving".into()),
+    }
 }
 
 // ------------------------------------------------------------ streaming ----
@@ -1118,7 +1382,9 @@ async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q)
         }
         let cached = app.paths.cache.join(format!("{id}.m4a"));
         if cached.exists() {
-            touch(&cached);   // the cache is trimmed least recently used first, by mtime
+            // the cache is trimmed least recently used first, by mtime
+            let c = cached.clone();
+            let _ = tokio::task::spawn_blocking(move || touch(&c)).await;
             return serve_file(&cached, req).await;
         }
         // One conversion per song: a second request for the same song waits on its lock and then
@@ -1133,11 +1399,11 @@ async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q)
             }
             let _slot = TRANSCODES.acquire().await.ok();
             let part = download::TempFile(app.paths.cache.join(format!("{id}.{}.part.m4a", seq())));
-            let mut c = tokio::process::Command::new(&app.paths.ffmpeg);
+            let mut c = tool(&app.paths.ffmpeg);
             c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&path)
                 .args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part.0);
             match download::run_capped(c, 900, 1 << 20).await {
-                Ok(o) if o.status.success() => { let _ = std::fs::rename(&part.0, &cached); }
+                Ok(o) if o.status.success() => { let _ = tokio::fs::rename(&part.0, &cached).await; }
                 _ => {
                     drop(held);
                     if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&id); }
@@ -1204,13 +1470,13 @@ async fn keep_ytdlp_current(app: Arc<App>) {
             log!("yt-dlp is missing from {}; downloads will fail until scripts/install.ps1 is run again (it fetches yt-dlp with its SHA-256 checked)",
                 app.paths.ytdlp.display());
         } else {
-            let mut c = tokio::process::Command::new(&app.paths.ytdlp);
+            let mut c = tool(&app.paths.ytdlp);
             c.args(["--ignore-config", "-U"]);
             if let Ok(o) = download::run_capped(c, 180, 1 << 20).await {
                 let out = String::from_utf8_lossy(&o.stdout);
                 if let Some(l) = out.lines().rev().find(|l| !l.trim().is_empty()) { log!("yt-dlp -U: {}", l.trim()); }
             }
-            let mut c = tokio::process::Command::new(&app.paths.ytdlp);
+            let mut c = tool(&app.paths.ytdlp);
             c.args(["--ignore-config", "--version"]);
             if let Ok(o) = download::run_capped(c, 60, 4096).await {
                 *app.ytdlp_version.write().unwrap() = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -1219,6 +1485,10 @@ async fn keep_ytdlp_current(app: Arc<App>) {
         tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
     }
 }
+
+/// Tests that change or read the process environment take this, so they never run at the same time.
+#[cfg(test)]
+pub static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1258,6 +1528,7 @@ mod tests {
 
     #[test]
     fn a_guest_assertion_is_signed_in_as_a_guest_and_may_not_write() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let k = pair();
         let dir = std::env::temp_dir().join(format!("sphere-music-key-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1281,7 +1552,10 @@ mod tests {
         // the owner, by id
         let owner = mint(&k, json!({"sub": "1", "login": "o", "host": HOST, "iat": now, "exp": now + 60, "amr": ["hwk"]}));
         let who = signed_in(&with(&owner), Peer(true)).expect("the owner is signed in");
-        assert!(!who.guest && !who.local && who.login == "o");
+        assert!(!who.guest && !who.local && !who.api && who.login == "o");
+        // an API key acting for the owner is marked, so the guard lets it read only
+        let key = mint(&k, json!({"sub": "1", "login": "o", "host": HOST, "iat": now, "exp": now + 60, "amr": ["api"]}));
+        assert!(signed_in(&with(&key), Peer(true)).expect("an API key is signed in").api);
         // a valid assertion for any other account is nobody, owner or guest
         let stranger = mint(&k, json!({"sub": "2", "login": "o", "host": HOST, "iat": now, "exp": now + 60, "amr": ["hwk"]}));
         assert!(signed_in(&with(&stranger), Peer(true)).is_none());
@@ -1355,6 +1629,26 @@ mod tests {
         for p in ["/api/state", "/api/search", "/api/uploads", "/cover/1", "/", "/healthz"] {
             assert!(!no_deadline(p), "{p}");
         }
+    }
+
+    #[test]
+    fn tools_never_see_the_servers_secrets() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DATABASE_URL", "postgresql://u:secret@h/db");
+        std::env::set_var("MUSIC_LOCAL_TOKEN", "00");
+        let c = tool("yt-dlp");
+        let envs: Vec<String> = c.as_std().get_envs().filter(|(_, v)| v.is_some()).map(|(k, _)| k.to_string_lossy().to_uppercase()).collect();
+        std::env::remove_var("DATABASE_URL");
+        std::env::remove_var("MUSIC_LOCAL_TOKEN");
+        assert!(envs.contains(&"PATH".to_string()), "{envs:?}");
+        assert!(!envs.iter().any(|k| k == "DATABASE_URL" || k == "MUSIC_LOCAL_TOKEN"), "{envs:?}");
+    }
+
+    #[test]
+    fn guest_lookups_share_a_budget() {
+        let allowed = (0..GUEST_LOOKUPS_PER_MIN * 3).filter(|_| guest_lookup_allowed()).count() as u32;
+        // a minute boundary can fall inside the loop, so up to twice the budget, never all of them
+        assert!((GUEST_LOOKUPS_PER_MIN..=GUEST_LOOKUPS_PER_MIN * 2).contains(&allowed), "{allowed}");
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub fn sub_in(p: &Value, ids: &[String]) -> bool {
         Some(Value::Number(n)) => n.to_string(),
         _ => return false,
     };
-    !sub.is_empty() && ids.iter().any(|i| *i == sub)
+    !sub.is_empty() && ids.contains(&sub)
 }
 
 pub fn is_owner(p: &Value) -> bool {
@@ -112,6 +112,7 @@ mod tests {
 
     #[test]
     fn the_real_gateway_config_is_found_from_the_exe() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Test exes live under target\, which is also below the Infrastructure folder.
         if std::env::var_os("SPHERE_AUTH_DIR").is_none() {
             if let Some(f) = config_file() {

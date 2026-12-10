@@ -20,10 +20,12 @@ browser ─► Cloudflare ─► cloudflared ─► sphere-auth :8700 (enforce) 
   straight away through YouTube's embedded player (hidden), while the server downloads it ahead of
   anything else queued. When the file lands, playback moves to the local copy at the same spot.
   If YouTube won't embed a song, it starts as soon as the download finishes.
-- **Paste a link**: YouTube / YouTube Music videos, playlists and albums, SoundCloud, Bandcamp,
-  Deezer. **Spotify** playlist, album or track links are imported by matching each
-  song on YouTube Music (artist, title, length; Spotify's page lists up to 100 songs of a playlist).
-  Songs already in the library are reused, not downloaded twice.
+- **Paste a link**: YouTube / YouTube Music videos, playlists and albums, SoundCloud, Bandcamp.
+  **Spotify** and **Deezer** playlist, album or track links are imported by matching each
+  song on YouTube Music (artist, title, length; Spotify's page lists up to 100 songs of a playlist,
+  Deezer's API up to 500). Deezer short links (link.deezer.com) must be opened first and the full
+  address pasted. Songs already in the library or already waiting in the queue are reused, not
+  downloaded twice.
 - **Upload** your own files (drag and drop anywhere): FLAC, ALAC, WAV, MP3, Opus… kept byte-for-byte.
 - **Play**: queue, shuffle, repeat, liked songs, playlists (drag to reorder, drag songs onto a
   playlist in the sidebar), albums, artists, play counts, lock-screen / media-key controls,
@@ -79,10 +81,10 @@ server still starts, answers `/healthz` 503 and retries; it never starts on an e
 
 | | |
 | --- | --- |
-| Service | scheduled task **SphereMusic** (`scripts/install.ps1` builds, installs and registers it). It starts the exe directly at logon and **every 5 minutes if it is not running**, and restarts it a minute after a crash |
+| Service | scheduled task **SphereMusic** (`scripts/install.ps1` builds, installs and registers it). It starts the exe directly at logon and **every minute if it is not running** |
 | Binary | `dist\sphere-music.exe` in this project (Rust, windowed build with no console, about 5 MB, ~16 MB RAM idle) |
-| Tools | `yt-dlp.exe` in `%LOCALAPPDATA%\sphere-music\bin`: the installer fetches it from the GitHub release with its SHA-256 checked; it updates itself daily (`yt-dlp -U`). Uses Node for YouTube's player script. ffmpeg/ffprobe from `PATH` |
-| Data | `%LOCALAPPDATA%\sphere-music\`: `music.db`, `server.log`, `cache\`, `tmp\` |
+| Tools | `yt-dlp.exe` in `%LOCALAPPDATA%\sphere-music\bin`: the installer fetches a pinned release, checked against the SHA-256 kept in the script; it updates itself daily (`yt-dlp -U`). Uses Node for YouTube's player script. ffmpeg/ffprobe from `PATH` |
+| Data | `%LOCALAPPDATA%\sphere-music\`: `server-YYYY-MM-DD.log` (one per day, 14 kept), `local-token.txt` (owner-only), `cache\`, `tmp\`; the index is in PostgreSQL |
 | Gateway | `music.spherein.space` in sphere-auth's `sphere.config.json`, `enforce` (icons and manifest open) |
 | Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- music.spherein.space` (or `node scripts/tunnel-add.mjs remove music.spherein.space`; one ingress rule + DNS record, other hosts probed before and after, rolled back if any gets worse) |
 | Status | `music` entry in Nova's `config.json` `services`: shown on status.spherein.space; Nova's repair loop opens a repair job if it stays down past the task's own restarts |
@@ -106,7 +108,12 @@ entries taken from one playlist page; nothing is downloaded, uploaded or transco
 5 GB free; the AAC cache is trimmed to 2 GB (least recently played first); every ffmpeg, ffprobe
 and yt-dlp run has a time limit and is killed when it runs out (the real ffmpeg.exe is used, not
 Chocolatey's shim, so nothing is left running); a job that was running when the server stopped
-three times is marked failed instead of being started again. Job errors shown in the page have
+three times is marked failed instead of being started again (a clean stop, SIGTERM or Ctrl-C,
+hands running downloads back to the queue without counting them; in the image tini is PID 1).
+Only one copy runs downloads: it holds a PostgreSQL advisory lock, and a second copy (the Windows
+exe next to the pod, a rollout overlap) serves the site but leaves the queue alone. yt-dlp, ffmpeg
+and ffprobe start with a clean environment (no database URL or local token). API keys
+(`amr: ["api"]`) can only read; guest links share 30 searches a minute. Job errors shown in the page have
 this PC's folder names removed. If `yt-dlp.exe` goes missing it is not fetched by the server (that
 is what Defender flagged once); rerun the installer.
 

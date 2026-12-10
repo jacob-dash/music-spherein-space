@@ -19,7 +19,6 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 deadpool-postgres = "0.14"
 tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-pemfile = "2"
 # Only for the one-shot import of the old SQLite index (--import-legacy): cargo build --features legacy
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }

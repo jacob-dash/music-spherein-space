@@ -20,15 +20,16 @@ pub fn parse(url: &str) -> Option<(String, String)> {
 }
 
 pub async fn fetch(http: &reqwest::Client, kind: &str, id: &str) -> Result<List, String> {
-    let html = http
+    let r = http
         .get(format!("https://open.spotify.com/embed/{kind}/{id}"))
         .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
         .send()
         .await
-        .map_err(|e| format!("Spotify: {e}"))?
-        .text()
-        .await
         .map_err(|e| format!("Spotify: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("Spotify answered {}", r.status()));
+    }
+    let html = String::from_utf8_lossy(&crate::net::body_capped(r, 8 << 20).await.map_err(|e| format!("Spotify: {e}"))?).into_owned();
     let start = html.find("<script id=\"__NEXT_DATA__\"").ok_or("Spotify page had no track list")?;
     let body = &html[start..];
     let body = &body[body.find('>').ok_or("bad page")? + 1..];
