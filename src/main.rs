@@ -4,8 +4,10 @@
 //   browser ─► Cloudflare ─► cloudflared ─► sphere-auth (8700, enforce) ─► here (127.0.0.1:8860)
 //
 // Search comes from YouTube Music, audio from yt-dlp (original stream, never re-encoded),
-// files live in the library folder, the index in SQLite.
+// files live in the library folder, the index in PostgreSQL (DATABASE_URL).
 mod db;
+#[cfg(feature = "legacy")]
+mod legacy;
 mod deezer;
 mod download;
 mod net;
@@ -27,6 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -75,11 +78,14 @@ pub struct Paths {
     pub ytdlp: PathBuf,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
-    pub node: Option<PathBuf>,
+    /// yt-dlp's --js-runtimes value ("node:<path>", "quickjs:<path>"), for YouTube's challenges
+    pub js_runtime: Option<String>,
 }
 
 pub struct App {
-    pub db: Mutex<rusqlite::Connection>,
+    pub db: db::Db,
+    /// the schema is in place and the database answered once since start
+    pub ready: AtomicBool,
     pub http: reqwest::Client,
     pub paths: Paths,
     pub notify: tokio::sync::Notify,
@@ -97,9 +103,9 @@ impl App {
             // all of its traffic through the public-addresses-only proxy, native downloaders only
             // (ffmpeg as a downloader would make its own connections)
             "--proxy".into(), format!("http://127.0.0.1:{}", self.proxy_port), "--downloader".into(), "native".into()];
-        if let Some(n) = &self.paths.node {
+        if let Some(js) = &self.paths.js_runtime {
             v.push("--js-runtimes".into());
-            v.push(format!("node:{}", n.display()));
+            v.push(js.clone());
         }
         v.push("--ffmpeg-location".into());
         v.push(self.paths.ffmpeg.to_string_lossy().into_owned());
@@ -154,7 +160,15 @@ pub fn free_bytes(p: &Path) -> Option<u64> {
     let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
     (ok != 0).then_some(avail)
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn free_bytes(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL-terminated path and a zeroed struct the call fills in.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+#[cfg(not(any(windows, unix)))]
 pub fn free_bytes(_: &Path) -> Option<u64> { None }
 
 pub fn disk_ok(app: &App) -> Result<(), String> {
@@ -194,6 +208,39 @@ fn replace_ignore_case(s: &str, pat: &str, with: &str) -> String {
     out
 }
 
+/// DATABASE_URL, else the DATABASE_URL line of SPHERE_MUSIC_DB_ENV (default on Windows:
+/// Infrastructure\data\sphere-k8s\secrets\music.env, the file the cluster kit writes).
+fn database_url() -> Option<String> {
+    if let Ok(u) = std::env::var("DATABASE_URL") {
+        if !u.is_empty() { return Some(u); }
+    }
+    let file = std::env::var("SPHERE_MUSIC_DB_ENV").map(PathBuf::from).ok().or_else(|| {
+        std::env::var("USERPROFILE").ok().map(|h| Path::new(&h).join("Desktop").join("Infrastructure").join("data").join("sphere-k8s").join("secrets").join("music.env"))
+    })?;
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines().find_map(|l| l.trim().strip_prefix("DATABASE_URL=").map(|v| v.trim().to_string()))
+}
+
+/// Connects (retrying until the database answers), applies the migrations, puts interrupted jobs
+/// back in the queue, then starts the download workers. Until then /healthz answers 503.
+async fn bring_up_database(app: Arc<App>) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let r = async { app.db.migrate().await?; app.db.requeue_interrupted().await }.await;
+        match r {
+            Ok(()) => break,
+            Err(e) => {
+                log!("database not ready ({e}); retrying in {}s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+    app.ready.store(true, Ordering::Relaxed);
+    log!("database ready");
+    download::spawn_workers(app.clone());
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
@@ -201,28 +248,73 @@ async fn main() {
     let library = std::env::var("MUSIC_LIBRARY").map(PathBuf::from).unwrap_or_else(|_| {
         Path::new(&std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("Music").join("Sphere Music")
     });
+    let tool = |env: &str, name: &str| std::env::var(env).map(PathBuf::from).unwrap_or_else(|_| real_tool(name));
     let paths = Paths {
-        tmp: data.join("tmp"),
+        tmp: std::env::var("SPHERE_MUSIC_TMP").map(PathBuf::from).unwrap_or_else(|_| data.join("tmp")),
         cache: data.join("cache"),
-        ytdlp: data.join("bin").join("yt-dlp.exe"),
-        ffmpeg: real_tool("ffmpeg"),
-        ffprobe: real_tool("ffprobe"),
-        node: which("node.exe").or_else(|| which("node")),
+        ytdlp: data.join("bin").join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }),
+        ffmpeg: tool("MUSIC_FFMPEG", "ffmpeg"),
+        ffprobe: tool("MUSIC_FFPROBE", "ffprobe"),
+        js_runtime: std::env::var("MUSIC_JS_RUNTIME").ok().filter(|s| !s.is_empty())
+            .or_else(|| which("node.exe").or_else(|| which("node")).map(|n| format!("node:{}", n.display()))),
         library,
         data,
     };
+    let url = database_url().unwrap_or_else(|| {
+        eprintln!("DATABASE_URL is not set (and no music.env was found)");
+        std::process::exit(2);
+    });
+    let database = db::Db::new(&url, paths.library.clone()).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--import-legacy") {
+        #[cfg(feature = "legacy")]
+        {
+            let Some(dir) = args.get(i + 1) else { eprintln!("--import-legacy <old data folder>"); std::process::exit(2) };
+            let flag = |f: &str| args.iter().any(|a| a == f);
+            match legacy::import(&database, Path::new(dir), flag("--mirror"), flag("--rename")).await {
+                Ok(()) => std::process::exit(0),
+                Err(e) => { eprintln!("import failed: {e}"); std::process::exit(1) }
+            }
+        }
+        #[cfg(not(feature = "legacy"))]
+        {
+            let _ = i;
+            eprintln!("this build has no SQLite importer: cargo build --release --features legacy");
+            std::process::exit(2);
+        }
+    }
+
     for d in [&paths.data, &paths.library, &paths.tmp, &paths.cache, &paths.data.join("bin")] {
         std::fs::create_dir_all(d).expect("creating data folders");
     }
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(paths.data.join("server.log")) {
-        let _ = LOG.set(Mutex::new(f));
+    // SPHERE_MUSIC_LOG=stdout (containers): no log file, the runtime keeps stdout.
+    if std::env::var("SPHERE_MUSIC_LOG").as_deref() != Ok("stdout") {
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(paths.data.join("server.log")) {
+            let _ = LOG.set(Mutex::new(f));
+        }
     }
     std::panic::set_hook(Box::new(|p| log_line(&format!("panic: {p}"))));
     let _ = LOCAL_TOKEN.set(local_token(&paths.data));
+    // A fresh volume gets the yt-dlp the image ships (it updates itself daily from there).
+    if let (false, Ok(seed)) = (paths.ytdlp.exists(), std::env::var("MUSIC_YTDLP_SEED")) {
+        match std::fs::copy(&seed, &paths.ytdlp) {
+            Ok(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&paths.ytdlp, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            Err(e) => log!("could not copy yt-dlp from {seed}: {e}"),
+        }
+    }
     let _ = std::fs::remove_dir_all(&paths.tmp);
     let _ = std::fs::create_dir_all(&paths.tmp);
     trim_cache(&paths.cache, CACHE_MAX);
-    let conn = db::open(&paths.data.join("music.db")).expect("opening music.db");
     let http = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
         .connect_timeout(Duration::from_secs(10))
@@ -232,12 +324,13 @@ async fn main() {
         .build()
         .unwrap();
     let proxy_port = net::start_proxy().await.expect("starting the download proxy");
-    let app = Arc::new(App { db: Mutex::new(conn), http, paths, notify: tokio::sync::Notify::new(), ytdlp_version: RwLock::new(String::new()), proxy_port });
-    log!("library {} | data {} | ffmpeg {} | ffprobe {} | node {:?}", app.paths.library.display(), app.paths.data.display(),
-        app.paths.ffmpeg.display(), app.paths.ffprobe.display(), app.paths.node);
+    let app = Arc::new(App { db: database, ready: AtomicBool::new(false), http, paths, notify: tokio::sync::Notify::new(),
+        ytdlp_version: RwLock::new(String::new()), proxy_port });
+    log!("library {} | data {} | ffmpeg {} | ffprobe {} | js {:?}", app.paths.library.display(), app.paths.data.display(),
+        app.paths.ffmpeg.display(), app.paths.ffprobe.display(), app.paths.js_runtime);
 
     tokio::spawn(keep_ytdlp_current(app.clone()));
-    download::spawn_workers(app.clone());
+    tokio::spawn(bring_up_database(app.clone()));
 
     let api = Router::new()
         .route("/api/state", get(state))
@@ -270,8 +363,10 @@ async fn main() {
         .with_state(app.clone());
 
     let port = std::env::var("SPHERE_MUSIC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("the port is taken");
-    log!("listening on http://127.0.0.1:{port}");
+    // 127.0.0.1 on Windows; SPHERE_MUSIC_BIND=0.0.0.0 in a pod (the gateway reaches it by Service).
+    let bind = std::env::var("SPHERE_MUSIC_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await.expect("the port is taken");
+    log!("listening on http://{bind}:{port}");
     serve(listener, router).await;
 }
 
@@ -286,8 +381,8 @@ const RESPONSE_START: Duration = Duration::from_secs(120);
 
 async fn serve(listener: tokio::net::TcpListener, router: Router) {
     loop {
-        let sock = match listener.accept().await {
-            Ok((s, _)) => s,
+        let (sock, peer) = match listener.accept().await {
+            Ok(x) => x,
             Err(e) => {
                 log!("accept failed: {e}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -296,8 +391,12 @@ async fn serve(listener: tokio::net::TcpListener, router: Router) {
         };
         let router = router.clone();
         tokio::spawn(async move {
+            // Which address the connection came from: only a loopback peer can be "this PC" (see signed_in).
+            let peer = Peer(peer.ip().is_loopback());
             let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                router.clone().oneshot(req.map(axum::body::Body::new))
+                let mut req = req.map(axum::body::Body::new);
+                req.extensions_mut().insert(peer);
+                router.clone().oneshot(req)
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .timer(hyper_util::rt::TokioTimer::new())
@@ -329,7 +428,9 @@ async fn deadline(req: Request, next: Next) -> Response {
 // signature checked with the gateway's public key (%LOCALAPPDATA%\sphere-auth\signing.pub),
 // 60 s, naming music.spherein.space: sphere_auth.rs (vendored from auth-spherein-space/clients).
 // Guest links carry amr ["guest"]: they may listen and like songs, nothing else.
-// Loopback Host = this PC; its writes also need the token in <data>\local-token.txt.
+// Loopback Host from a loopback peer = this PC; its writes also need the token in <data>\local-token.txt
+// (or MUSIC_LOCAL_TOKEN). In a pod the only loopback peer is `kubectl port-forward`: the gateway and other
+// pods come from pod addresses and are never "this PC", whatever Host they send.
 const OPEN: &[&str] = &["/healthz", "/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico"];
 
 /// Who a request is from, as the guard decided. Every route behind the guard can rely on it.
@@ -340,9 +441,17 @@ pub struct Who {
     pub local: bool,
 }
 
+/// Whether the connection came from a loopback address (set per connection in serve()).
+#[derive(Clone, Copy, Debug)]
+pub struct Peer(pub bool);
+
 static LOCAL_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The secret local tools send (X-Music-Token) to write over loopback; made once, kept in the data folder.
 fn local_token(data: &Path) -> String {
+    if let Ok(s) = std::env::var("MUSIC_LOCAL_TOKEN") {
+        let s = s.trim().to_string();
+        if s.len() >= 32 && s.chars().all(|c| c.is_ascii_hexdigit()) { return s; }
+    }
     let f = data.join("local-token.txt");
     if let Ok(s) = std::fs::read_to_string(&f) {
         let s = s.trim().to_string();
@@ -383,14 +492,29 @@ fn loopback(host: &str) -> bool {
     host == "127.0.0.1" || host == "localhost"
 }
 
-fn signed_in(headers: &HeaderMap) -> Option<Who> {
+/// A browser request that some other page made: Origin is present and is not the address the request was sent to,
+/// or Sec-Fetch-Site is present and not same-origin / none (typed address, bookmark). Scripts send neither. Without
+/// this, any web page open on this PC could read the library from 127.0.0.1 as the owner.
+fn from_another_site(headers: &HeaderMap) -> bool {
+    let text = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+    let own = text("host").map(|h| format!("http://{}", h.to_ascii_lowercase()));
+    let foreign_origin = text("origin").is_some_and(|o| own.as_deref() != Some(o));
+    let foreign_site = text("sec-fetch-site").is_some_and(|s| s != "same-origin" && s != "none");
+    foreign_origin || foreign_site
+}
+
+fn signed_in(headers: &HeaderMap, peer: Peer) -> Option<Who> {
     let host = host_of(headers)?;
     if loopback(&host) {
+        if !peer.0 {
+            // A loopback Host from another machine or pod: someone pretending to be this PC.
+            return None;
+        }
         // "This PC" means a direct request. Anything relayed by Cloudflare, the gateway or another
         // proxy carries one of these and is never trusted on the Host name alone.
         let relayed = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "cf-ray", "via"]
             .iter().any(|h| headers.contains_key(*h));
-        return (!relayed).then(|| Who { login: "local".into(), guest: false, local: true });
+        return (!relayed && !from_another_site(headers)).then(|| Who { login: "local".into(), guest: false, local: true });
     }
     if host != HOST {
         return None;
@@ -406,6 +530,16 @@ fn signed_in(headers: &HeaderMap) -> Option<Who> {
     Some(Who { login, guest, local: false })
 }
 
+/// A track as a guest sees it: none of the owner's listening data (plays, last played, likes); `liked` is the
+/// guest links' own set.
+fn guest_view(t: &mut Value, likes: &HashMap<i64, i64>) {
+    let liked_at = t["id"].as_i64().and_then(|id| likes.get(&id).copied());
+    t["plays"] = json!(0);
+    t["last_played"] = Value::Null;
+    t["liked"] = json!(liked_at.is_some());
+    t["liked_at"] = json!(liked_at.unwrap_or(0));
+}
+
 fn forbidden(msg: &str) -> Response {
     (StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], Json(json!({"error": msg}))).into_response()
 }
@@ -413,7 +547,8 @@ fn forbidden(msg: &str) -> Response {
 async fn guard(mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let open = OPEN.contains(&path.as_str());
-    let who = signed_in(req.headers());
+    let peer = req.extensions().get::<Peer>().copied().unwrap_or(Peer(false));
+    let who = signed_in(req.headers(), peer);
     if !open && who.is_none() {
         return (StatusCode::UNAUTHORIZED, [(header::CACHE_CONTROL, "no-store")], "Sign in at https://auth.spherein.space").into_response();
     }
@@ -441,6 +576,9 @@ async fn guard(mut req: Request, next: Next) -> Response {
                 return forbidden("guest links can listen and like songs, nothing else");
             }
         }
+    } else if who.as_ref().is_some_and(|w| w.guest) && (path == "/api/jobs" || path.starts_with("/api/jobs/")) {
+        // Download history names sources and links: the owner's alone.
+        return forbidden("guest links can listen and like songs, nothing else");
     } else if cross && (path.starts_with("/stream/") || path.starts_with("/cover/")) {
         // Another site embedding a stream (or making the server transcode one) with your sign-in.
         return forbidden("cross-site request");
@@ -536,28 +674,41 @@ fn ok(v: Value) -> R {
     Ok(Json(v).into_response())
 }
 
-async fn healthz(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let c = app.db.lock().unwrap();
-    let tracks: i64 = c.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap_or(-1);
-    let queued: i64 = c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", [], |r| r.get(0)).unwrap_or(-1);
+async fn healthz(State(app): State<Arc<App>>, who: Option<Extension<Who>>) -> Response {
+    // The database must answer: a server that can't reach it is not healthy (it never starts empty).
+    let counts = if app.ready.load(Ordering::Relaxed) {
+        tokio::time::timeout(Duration::from_secs(4), app.db.counts()).await.ok().and_then(Result::ok)
+    } else {
+        None
+    };
     let v = app.ytdlp_version.read().unwrap().clone();
-    let ok = tracks >= 0 && app.paths.ytdlp.exists();
+    let ok = counts.is_some() && app.paths.ytdlp.exists();
+    let (tracks, queued) = counts.unwrap_or((-1, -1));
     // The path is open (health checks); the details are only for this PC and signed-in visitors.
-    let body = if signed_in(&headers).is_some() { json!({"ok": ok, "tracks": tracks, "queue": queued, "yt_dlp": v}) } else { json!({"ok": ok}) };
-    (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(body)).into_response()
+    let body = if who.is_some() {
+        json!({"ok": ok, "tracks": tracks, "queue": queued, "yt_dlp": v, "database": app.ready.load(Ordering::Relaxed)})
+    } else {
+        json!({"ok": ok})
+    };
+    (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
-async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> R {
-    let c = app.db.lock().unwrap();
-    let tracks = db::all_tracks(&c).map_err(ise)?;
-    let playlists = db::playlists(&c).map_err(ise)?;
-    let active: i64 = c.query_row("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", [], |r| r.get(0)).map_err(ise)?;
+async fn state(State(app): State<Arc<App>>, Extension(who): Extension<Who>) -> R {
+    let tracks = app.db.all_tracks().await.map_err(ise)?;
+    let playlists = app.db.playlists().await.map_err(ise)?;
+    let active = app.db.active_jobs().await.map_err(ise)?;
     let size: i64 = tracks.iter().map(|t| t.size).sum();
-    let who = signed_in(&headers);
     // Where the files live on disk is only shown on this PC.
-    let path = who.as_ref().filter(|w| w.local).map(|_| app.paths.library.display().to_string());
+    let path = who.local.then(|| app.paths.library.display().to_string());
+    let mut tracks = serde_json::to_value(&tracks).map_err(ise)?;
+    if who.guest {
+        let likes = app.db.guest_likes().await.map_err(ise)?;
+        for t in tracks.as_array_mut().into_iter().flatten() {
+            guest_view(t, &likes);
+        }
+    }
     ok(json!({"tracks": tracks, "playlists": playlists, "active_jobs": active, "library_bytes": size,
-        "library_path": path, "user": who.as_ref().map(|w| w.login.clone()), "guest": who.as_ref().map(|w| w.guest).unwrap_or(true),
+        "library_path": path, "user": who.login.clone(), "guest": who.guest,
         "yt_dlp": *app.ytdlp_version.read().unwrap()}))
 }
 
@@ -576,35 +727,36 @@ async fn track_patch(State(app): State<Arc<App>>, Extension(who): Extension<Who>
     if who.guest && edits {
         return Err(err(StatusCode::FORBIDDEN, "guest links can listen and like songs, nothing else"));
     }
-    let c = app.db.lock().unwrap();
-    db::track(&c, id).map_err(ise)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such track"))?;
+    app.db.track(id).await.map_err(ise)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such track"))?;
+    if who.guest {
+        if let Some(l) = p.liked {
+            app.db.set_guest_like(id, l).await.map_err(ise)?;
+        }
+        let mut v = serde_json::to_value(app.db.track(id).await.map_err(ise)?).map_err(ise)?;
+        guest_view(&mut v, &app.db.guest_likes().await.map_err(ise)?);
+        return ok(v);
+    }
     if let Some(l) = p.liked {
-        c.execute("UPDATE tracks SET liked=?2 WHERE id=?1", rusqlite::params![id, if l { db::now() } else { 0 }]).map_err(ise)?;
+        app.db.set_like(id, l).await.map_err(ise)?;
     }
     for (col, v) in [("title", &p.title), ("artist", &p.artist), ("album", &p.album), ("album_artist", &p.album_artist)] {
         if let Some(v) = v {
             if col == "title" && v.trim().is_empty() { return Err(bad("title can't be empty")); }
-            c.execute(&format!("UPDATE tracks SET {col}=?2 WHERE id=?1"), rusqlite::params![id, v.trim().chars().take(300).collect::<String>()]).map_err(ise)?;
+            app.db.set_text(id, col, &v.trim().chars().take(300).collect::<String>()).await.map_err(ise)?;
         }
     }
-    if let Some(n) = p.track_no { c.execute("UPDATE tracks SET track_no=?2 WHERE id=?1", rusqlite::params![id, n]).map_err(ise)?; }
-    if let Some(y) = p.year { c.execute("UPDATE tracks SET year=?2 WHERE id=?1", rusqlite::params![id, y]).map_err(ise)?; }
-    ok(json!(db::track(&c, id).map_err(ise)?))
+    if let Some(n) = p.track_no { app.db.set_track_no(id, n).await.map_err(ise)?; }
+    if let Some(y) = p.year { app.db.set_year(id, y).await.map_err(ise)?; }
+    ok(json!(app.db.track(id).await.map_err(ise)?))
 }
 
 async fn track_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
-    let t = {
-        let c = app.db.lock().unwrap();
-        let t = db::track(&c, id).map_err(ise)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such track"))?;
-        c.execute("DELETE FROM tracks WHERE id=?1", [id]).map_err(ise)?;
-        t
-    };
+    let t = app.db.delete_track(id).await.map_err(ise)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such track"))?;
     let file = PathBuf::from(&t.path);
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_file(app.paths.cache.join(format!("{id}.m4a")));
     if let Some(cv) = &t.cover_path {
-        let still: bool = app.db.lock().unwrap().query_row("SELECT 1 FROM tracks WHERE cover=?1", [cv], |_| Ok(())).is_ok();
-        if !still { let _ = std::fs::remove_file(cv); }
+        if !app.db.cover_in_use(cv).await.unwrap_or(true) { let _ = std::fs::remove_file(cv); }
     }
     // Tidy empty album / artist folders, never the library root.
     let mut dir = file.parent().map(Path::to_path_buf);
@@ -615,8 +767,12 @@ async fn track_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) ->
     ok(json!({"ok": true}))
 }
 
-async fn track_played(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
-    app.db.lock().unwrap().execute("UPDATE tracks SET plays=plays+1, last_played=?2 WHERE id=?1", rusqlite::params![id, db::now()]).map_err(ise)?;
+async fn track_played(State(app): State<Arc<App>>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<i64>) -> R {
+    if who.guest {
+        // The owner's play counts and recently played are not a guest's to change.
+        return ok(json!({"ok": true}));
+    }
+    app.db.played(id).await.map_err(ise)?;
     ok(json!({"ok": true}))
 }
 
@@ -626,25 +782,15 @@ struct SearchQ {
     #[serde(default)]
     r#type: String,
 }
-fn library_index(app: &App) -> HashMap<String, i64> {
-    let c = app.db.lock().unwrap();
-    let mut s = c.prepare("SELECT source_id, id FROM tracks WHERE source_id IS NOT NULL").unwrap();
-    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
-}
-fn queued_index(app: &App) -> HashMap<String, i64> {
-    let c = app.db.lock().unwrap();
-    let mut s = c.prepare("SELECT json_extract(meta,'$.video_id'), id FROM jobs WHERE status IN ('queued','running') AND json_extract(meta,'$.video_id') IS NOT NULL").unwrap();
-    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
-}
 async fn search(State(app): State<Arc<App>>, Query(q): Query<SearchQ>) -> R {
     let query = q.q.trim();
     if query.is_empty() { return ok(json!({"songs": [], "albums": []})); }
-    let (lib, queued) = (library_index(&app), queued_index(&app));
     if q.r#type == "albums" {
         let albums = ytm::search_albums(&app.http, query).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         return ok(json!({"albums": albums}));
     }
     let songs = ytm::search_songs(&app.http, query).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let (lib, queued) = (app.db.library_index().await.map_err(ise)?, app.db.queued_index().await.map_err(ise)?);
     let songs: Vec<Value> = songs.into_iter().map(|s| {
         let mut v = json!(s);
         v["track_id"] = json!(lib.get(&format!("yt:{}", s.video_id)));
@@ -656,7 +802,7 @@ async fn search(State(app): State<Arc<App>>, Query(q): Query<SearchQ>) -> R {
 
 async fn album(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> R {
     let a = ytm::album(&app.http, &id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
-    let (lib, queued) = (library_index(&app), queued_index(&app));
+    let (lib, queued) = (app.db.library_index().await.map_err(ise)?, app.db.queued_index().await.map_err(ise)?);
     let mut v = json!(a);
     if let Some(ts) = v["tracks"].as_array_mut() {
         for t in ts {
@@ -669,23 +815,25 @@ async fn album(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> R {
     ok(v)
 }
 
+fn queue_full(room: i64) -> Response {
+    err(StatusCode::TOO_MANY_REQUESTS,
+        format!("the download queue holds {} songs at most and has room for {}; wait for it to empty", db::MAX_QUEUED, room.max(0)))
+}
+
 /// Room left in the download queue, or the answer to give when there is none (or no disk space).
-fn queue_room(app: &App, wanted: usize) -> Result<i64, Response> {
+async fn queue_room(app: &App, wanted: usize) -> Result<i64, Response> {
     disk_ok(app).map_err(|e| err(StatusCode::INSUFFICIENT_STORAGE, e))?;
-    let active = db::active_jobs(&app.db.lock().unwrap()).map_err(ise)?;
+    let active = app.db.active_jobs().await.map_err(ise)?;
     let room = db::MAX_QUEUED - active;
     if (wanted as i64) > room {
-        return Err(err(StatusCode::TOO_MANY_REQUESTS,
-            format!("the download queue holds {} songs at most and has room for {}; wait for it to empty", db::MAX_QUEUED, room.max(0))));
+        return Err(queue_full(room));
     }
     Ok(room)
 }
 
-fn enqueue(app: &App, metas: &[Value]) -> Result<Vec<i64>, Response> {
-    queue_room(app, metas.len())?;
-    let c = app.db.lock().unwrap();
-    let ids = metas.iter().map(|m| db::add_job(&c, m)).collect::<Result<Vec<_>, _>>().map_err(ise)?;
-    drop(c);
+async fn enqueue(app: &App, metas: &[Value]) -> Result<Vec<i64>, Response> {
+    disk_ok(app).map_err(|e| err(StatusCode::INSUFFICIENT_STORAGE, e))?;
+    let ids = app.db.add_jobs(metas).await.map_err(ise)?.map_err(queue_full)?;
     app.notify.notify_waiters();
     Ok(ids)
 }
@@ -693,7 +841,7 @@ fn enqueue(app: &App, metas: &[Value]) -> Result<Vec<i64>, Response> {
 /// One song (from search: video_id + names), or any link yt-dlp understands, or a Spotify link.
 async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     if let Some(p) = b["playlist_id"].as_i64() {
-        if !db::playlist_exists(&app.db.lock().unwrap(), p) { return Err(bad("no such playlist")); }
+        if !app.db.playlist_exists(p).await.map_err(ise)? { return Err(bad("no such playlist")); }
     }
     if let Some(v) = b["video_id"].as_str().map(String::from) {
         if v.len() != 11 || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Err(bad("bad video id")); }
@@ -710,11 +858,11 @@ async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
         if b["now"].as_bool() == Some(true) { m["now"] = json!(true); }
         // Played before it was downloaded: reuse a job already waiting for it, ahead of the rest.
         if b["now"].as_bool() == Some(true) {
-            if let Some(id) = db::bump_song_job(&app.db.lock().unwrap(), &v).map_err(ise)? {
+            if let Some(id) = app.db.bump_song_job(&v).await.map_err(ise)? {
                 return ok(json!({"jobs": [id]}));
             }
         }
-        let ids = enqueue(&app, &[m])?;
+        let ids = enqueue(&app, &[m]).await?;
         return ok(json!({"jobs": ids}));
     }
     let url = b["url"].as_str().unwrap_or("").trim().to_string();
@@ -722,13 +870,13 @@ async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     // Links go to yt-dlp: only the music sites this app is for, on public internet addresses.
     net::check_source(&url).map_err(bad)?;
     net::check_public(&url).await.map_err(bad)?;
-    queue_room(&app, 1)?;
+    queue_room(&app, 1).await?;
     if let Some((kind, id)) = spotify::parse(&url) {
         let list = spotify::fetch(&app.http, &kind, &id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
-        queue_room(&app, list.tracks.len())?;
+        queue_room(&app, list.tracks.len()).await?;
         let mut playlist = b["playlist_id"].as_i64();
         if playlist.is_none() && b["new_playlist"].as_bool() == Some(true) && list.kind != "track" {
-            playlist = Some(db::create_playlist(&app.db.lock().unwrap(), &list.name).map_err(ise)?);
+            playlist = Some(app.db.create_playlist(&list.name).await.map_err(ise)?);
         }
         let album = (list.kind == "album").then(|| list.name.clone());
         let metas: Vec<Value> = list.tracks.iter().enumerate().map(|(i, (artist, title, dur))| {
@@ -736,10 +884,10 @@ async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
             if let Some(a) = &album { m["album"] = json!(a); m["track_no"] = json!(i + 1); }
             m
         }).collect();
-        let ids = enqueue(&app, &metas)?;
+        let ids = enqueue(&app, &metas).await?;
         return ok(json!({"jobs": ids, "playlist_id": playlist, "name": list.name}));
     }
-    let ids = enqueue(&app, &[json!({"kind": "url", "url": url, "playlist_id": b["playlist_id"].as_i64(), "new_playlist": b["new_playlist"].as_bool()})])?;
+    let ids = enqueue(&app, &[json!({"kind": "url", "url": url, "playlist_id": b["playlist_id"].as_i64(), "new_playlist": b["new_playlist"].as_bool()})]).await?;
     ok(json!({"jobs": ids}))
 }
 
@@ -747,10 +895,10 @@ async fn download_album(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R 
     let id = b["browse_id"].as_str().ok_or_else(|| bad("browse_id missing"))?;
     let a = ytm::album(&app.http, id).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
     let wanted = b["video_ids"].as_array().map(|v| v.len()).unwrap_or(a.tracks.len()).min(a.tracks.len());
-    queue_room(&app, wanted)?;
+    queue_room(&app, wanted).await?;
     let mut playlist = b["playlist_id"].as_i64();
     if playlist.is_none() && b["new_playlist"].as_bool() == Some(true) {
-        playlist = Some(db::create_playlist(&app.db.lock().unwrap(), &a.title).map_err(ise)?);
+        playlist = Some(app.db.create_playlist(&a.title).await.map_err(ise)?);
     }
     let only: Option<Vec<String>> = b["video_ids"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect());
     let metas: Vec<Value> = a.tracks.iter().filter_map(|t| {
@@ -759,88 +907,78 @@ async fn download_album(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R 
         Some(json!({"kind": "song", "video_id": vid, "title": t.title, "artist": t.artist, "album": a.title, "album_artist": a.artist,
             "track_no": t.track_no, "year": a.year, "cover": a.cover, "duration": t.duration, "playlist_id": playlist}))
     }).collect();
-    let ids = enqueue(&app, &metas)?;
+    let ids = enqueue(&app, &metas).await?;
     ok(json!({"jobs": ids, "playlist_id": playlist}))
 }
 
 async fn jobs(State(app): State<Arc<App>>) -> R {
-    ok(json!({"jobs": db::jobs(&app.db.lock().unwrap()).map_err(ise)?}))
+    ok(json!({"jobs": app.db.jobs().await.map_err(ise)?}))
 }
 async fn jobs_clear(State(app): State<Arc<App>>) -> R {
-    app.db.lock().unwrap().execute("DELETE FROM jobs WHERE status IN ('done','expanded','failed')", []).map_err(ise)?;
+    app.db.clear_jobs().await.map_err(ise)?;
     ok(json!({"ok": true}))
 }
 async fn job_retry(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
-    queue_room(&app, 1)?;
-    app.db.lock().unwrap().execute("UPDATE jobs SET status='queued', progress=0, error=NULL, finished_at=NULL, attempts=0 WHERE id=?1 AND status='failed'", [id]).map_err(ise)?;
+    queue_room(&app, 1).await?;
+    app.db.retry_job(id).await.map_err(ise)?;
     app.notify.notify_waiters();
     ok(json!({"ok": true}))
 }
 async fn job_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
-    app.db.lock().unwrap().execute("DELETE FROM jobs WHERE id=?1 AND status<>'running'", [id]).map_err(ise)?;
+    app.db.delete_job(id).await.map_err(ise)?;
     ok(json!({"ok": true}))
 }
 
 async fn playlists(State(app): State<Arc<App>>) -> R {
-    ok(json!({"playlists": db::playlists(&app.db.lock().unwrap()).map_err(ise)?}))
+    ok(json!({"playlists": app.db.playlists().await.map_err(ise)?}))
 }
 async fn playlist_create(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     let name = b["name"].as_str().unwrap_or("").trim();
     let name = if name.is_empty() { "New playlist" } else { name };
-    let c = app.db.lock().unwrap();
-    let id = db::create_playlist(&c, &name.chars().take(120).collect::<String>()).map_err(ise)?;
+    let id = app.db.create_playlist(&name.chars().take(120).collect::<String>()).await.map_err(ise)?;
     if let Some(ts) = b["track_ids"].as_array() {
         let ids: Vec<i64> = ts.iter().filter_map(|x| x.as_i64()).collect();
-        db::add_to_playlist(&c, id, &ids).map_err(ise)?;
+        app.db.add_to_playlist(id, &ids).await.map_err(ise)?;
     }
     ok(json!({"id": id}))
 }
-async fn playlist_get(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
-    let c = app.db.lock().unwrap();
-    let p = db::playlists(&c).map_err(ise)?.into_iter().find(|p| p["id"] == id).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such playlist"))?;
-    let tracks = db::playlist_tracks(&c, id).map_err(ise)?;
+async fn playlist_get(State(app): State<Arc<App>>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<i64>) -> R {
+    let p = app.db.playlists().await.map_err(ise)?.into_iter().find(|p| p["id"] == id).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such playlist"))?;
+    let mut tracks = app.db.playlist_tracks(id).await.map_err(ise)?;
+    if who.guest {
+        let likes = app.db.guest_likes().await.map_err(ise)?;
+        tracks.iter_mut().for_each(|t| guest_view(t, &likes));
+    }
     ok(json!({"playlist": p, "tracks": tracks}))
 }
 async fn playlist_patch(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Json(b): Json<Value>) -> R {
-    let c = app.db.lock().unwrap();
     if let Some(n) = b["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
-        c.execute("UPDATE playlists SET name=?2, updated_at=?3 WHERE id=?1", rusqlite::params![id, n.chars().take(120).collect::<String>(), db::now()]).map_err(ise)?;
+        app.db.rename_playlist(id, &n.chars().take(120).collect::<String>()).await.map_err(ise)?;
     }
     if let Some(d) = b["description"].as_str() {
-        c.execute("UPDATE playlists SET description=?2 WHERE id=?1", rusqlite::params![id, d.chars().take(500).collect::<String>()]).map_err(ise)?;
+        app.db.describe_playlist(id, &d.chars().take(500).collect::<String>()).await.map_err(ise)?;
     }
     ok(json!({"ok": true}))
 }
 async fn playlist_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
-    app.db.lock().unwrap().execute("DELETE FROM playlists WHERE id=?1", [id]).map_err(ise)?;
+    app.db.delete_playlist(id).await.map_err(ise)?;
     ok(json!({"ok": true}))
 }
 async fn playlist_add(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Json(b): Json<Value>) -> R {
     let ids: Vec<i64> = b["track_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-    let c = app.db.lock().unwrap();
-    if !db::playlist_exists(&c, id) { return Err(err(StatusCode::NOT_FOUND, "no such playlist")); }
-    let n = db::add_to_playlist(&c, id, &ids).map_err(ise)?;
+    if !app.db.playlist_exists(id).await.map_err(ise)? { return Err(err(StatusCode::NOT_FOUND, "no such playlist")); }
+    let n = app.db.add_to_playlist(id, &ids).await.map_err(ise)?;
     ok(json!({"added": n}))
 }
 async fn playlist_remove(State(app): State<Arc<App>>, UrlPath((id, entry)): UrlPath<(i64, i64)>) -> R {
-    let c = app.db.lock().unwrap();
-    c.execute("DELETE FROM playlist_tracks WHERE playlist_id=?1 AND rowid=?2", [id, entry]).map_err(ise)?;
-    c.execute("UPDATE playlists SET updated_at=?2 WHERE id=?1", [id, db::now()]).map_err(ise)?;
+    app.db.remove_entry(id, entry).await.map_err(ise)?;
     ok(json!({"ok": true}))
 }
 /// Moves one entry before another (or to the end when `before` is null).
 async fn playlist_move(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Json(b): Json<Value>) -> R {
     let entry = b["entry"].as_i64().ok_or_else(|| bad("entry missing"))?;
-    let c = app.db.lock().unwrap();
-    let mut s = c.prepare("SELECT rowid FROM playlist_tracks WHERE playlist_id=?1 ORDER BY pos, rowid").map_err(ise)?;
-    let mut order: Vec<i64> = s.query_map([id], |r| r.get(0)).map_err(ise)?.filter_map(Result::ok).collect();
-    drop(s);
-    if !order.contains(&entry) { return Err(bad("not in this playlist")); }
-    order.retain(|e| *e != entry);
-    let at = b["before"].as_i64().and_then(|x| order.iter().position(|e| *e == x)).unwrap_or(order.len());
-    order.insert(at, entry);
-    for (i, e) in order.iter().enumerate() {
-        c.execute("UPDATE playlist_tracks SET pos=?2 WHERE rowid=?1", rusqlite::params![e, i as f64 + 1.0]).map_err(ise)?;
+    if !app.db.move_entry(id, entry, b["before"].as_i64()).await.map_err(ise)? {
+        return Err(bad("not in this playlist"));
     }
     ok(json!({"ok": true}))
 }
@@ -892,12 +1030,12 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
             Err(e) => errors.push(scrub(&app, &format!("{name}: {e}"))),
         }
     }
-    if let Some(p) = playlist { let _ = db::add_to_playlist(&app.db.lock().unwrap(), p, &added); }
+    if let Some(p) = playlist { let _ = app.db.add_to_playlist(p, &added).await; }
     ok(json!({"added": added, "errors": errors}))
 }
 
 async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str, dir: &Path) -> Result<i64, String> {
-    if let Some(t) = db::track_by_source(&app.db.lock().unwrap(), sid).map_err(|e| e.to_string())? {
+    if let Some(t) = app.db.track_by_source(sid).await.map_err(|e| e.to_string())? {
         return Ok(t.id);
     }
     let p = download::ffprobe(app, tmp).await?;
@@ -934,7 +1072,7 @@ async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str, d
         codec: p.codec, bitrate: p.bitrate, sample_rate: p.sample_rate, size, loudness,
         source: "upload".into(), source_id: Some(sid.to_string()), source_url: None,
     };
-    let r = db::insert_track(&app.db.lock().unwrap(), &t);
+    let r = app.db.insert_track(&t).await;
     r.map_err(|e| { let _ = std::fs::remove_file(&dest); e.to_string() })
 }
 
@@ -971,9 +1109,13 @@ struct StreamQ {
 /// The stored file as-is (HTTP ranges, so seeking works). `?fmt=aac` is for browsers that
 /// can't play Opus/FLAC (older Safari): a 256 kbit/s AAC copy, made once and cached.
 async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q): Query<StreamQ>, req: Request) -> Response {
-    let t = match db::track(&app.db.lock().unwrap(), id) { Ok(Some(t)) => t, _ => return StatusCode::NOT_FOUND.into_response() };
+    let t = match app.db.track(id).await { Ok(Some(t)) => t, _ => return StatusCode::NOT_FOUND.into_response() };
     let path = PathBuf::from(&t.path);
     if q.fmt.as_deref() == Some("aac") && !["aac", "mp3"].contains(&t.codec.as_str()) {
+        // Converting runs ffmpeg and fills the cache: the owner's alone (a guest gets the stored file).
+        if req.extensions().get::<Who>().is_none_or(|w| w.guest) {
+            return forbidden("converted streams are for the owner");
+        }
         let cached = app.paths.cache.join(format!("{id}.m4a"));
         if cached.exists() {
             touch(&cached);   // the cache is trimmed least recently used first, by mtime
@@ -1044,7 +1186,7 @@ fn trim_cache(dir: &Path, max: u64) {
 }
 
 async fn cover(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, req: Request) -> Response {
-    let t = db::track(&app.db.lock().unwrap(), id);
+    let t = app.db.track(id).await;
     match t {
         Ok(Some(Track { cover_path: Some(c), .. })) => serve_file(Path::new(&c), req).await,
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -1134,26 +1276,26 @@ mod tests {
             h
         };
         let guest = mint(&k, json!({"sub": "1", "login": "guest", "host": HOST, "iat": now, "exp": now + 60, "amr": ["guest"]}));
-        let who = signed_in(&with(&guest)).expect("a valid guest is signed in");
+        let who = signed_in(&with(&guest), Peer(true)).expect("a valid guest is signed in");
         assert!(who.guest && !who.local);
         // the owner, by id
         let owner = mint(&k, json!({"sub": "1", "login": "o", "host": HOST, "iat": now, "exp": now + 60, "amr": ["hwk"]}));
-        let who = signed_in(&with(&owner)).expect("the owner is signed in");
+        let who = signed_in(&with(&owner), Peer(true)).expect("the owner is signed in");
         assert!(!who.guest && !who.local && who.login == "o");
         // a valid assertion for any other account is nobody, owner or guest
         let stranger = mint(&k, json!({"sub": "2", "login": "o", "host": HOST, "iat": now, "exp": now + 60, "amr": ["hwk"]}));
-        assert!(signed_in(&with(&stranger)).is_none());
+        assert!(signed_in(&with(&stranger), Peer(true)).is_none());
         let stranger_guest = mint(&k, json!({"sub": "2", "login": "guest", "host": HOST, "iat": now, "exp": now + 60, "amr": ["guest"]}));
-        assert!(signed_in(&with(&stranger_guest)).is_none());
+        assert!(signed_in(&with(&stranger_guest), Peer(true)).is_none());
         // no owner ids configured: nobody, not everybody
         std::env::set_var("SPHERE_OWNER_IDS", "");
-        assert!(signed_in(&with(&owner)).is_none());
+        assert!(signed_in(&with(&owner), Peer(true)).is_none());
         std::env::remove_var("SPHERE_OWNER_IDS");
         // a request claiming loopback while relayed is nobody
         let mut relayed = HeaderMap::new();
         relayed.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8860"));
         relayed.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
-        assert!(signed_in(&relayed).is_none());
+        assert!(signed_in(&relayed, Peer(true)).is_none());
         std::env::remove_var("SPHERE_AUTH_PUBLIC_KEY_FILE");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -1166,6 +1308,45 @@ mod tests {
             (Method::DELETE, "/api/playlists/1/entries/2"), (Method::POST, "/api/tracks/x/play"), (Method::POST, "/api/tracks/1/play/x")] {
             assert!(!guest_may(&m, p), "{m} {p}");
         }
+    }
+
+    #[test]
+    fn loopback_requests_from_other_sites_are_nobody() {
+        let req = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8860"));
+            for (k, v) in pairs {
+                h.insert(*k, HeaderValue::from_static(v));
+            }
+            signed_in(&h, Peer(true))
+        };
+        assert!(req(&[]).is_some_and(|w| w.local), "a script on this PC");
+        assert!(req(&[("origin", "http://127.0.0.1:8860"), ("sec-fetch-site", "same-origin")]).is_some(), "the page itself");
+        assert!(req(&[("sec-fetch-site", "none")]).is_some(), "a typed address");
+        assert!(req(&[("origin", "https://evil.example")]).is_none());
+        assert!(req(&[("origin", "http://127.0.0.1:8861")]).is_none());
+        assert!(req(&[("sec-fetch-site", "cross-site")]).is_none());
+        assert!(req(&[("sec-fetch-site", "same-site")]).is_none());
+    }
+
+    #[test]
+    fn a_loopback_host_from_another_address_is_nobody() {
+        // In a pod: the gateway or another pod sending Host: localhost is not this PC.
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("localhost:8860"));
+        assert!(signed_in(&h, Peer(false)).is_none());
+        assert!(signed_in(&h, Peer(true)).is_some_and(|w| w.local));
+    }
+
+    #[test]
+    fn guests_see_none_of_the_owners_listening_data() {
+        let mut t = json!({"id": 5, "title": "x", "plays": 9, "last_played": 100, "liked": true, "liked_at": 50});
+        guest_view(&mut t, &HashMap::new());
+        assert_eq!((t["plays"].clone(), t["last_played"].clone(), t["liked"].clone(), t["liked_at"].clone()), (json!(0), Value::Null, json!(false), json!(0)));
+        assert_eq!(t["title"], "x");
+        let mut t = json!({"id": 5, "liked": false, "liked_at": 0});
+        guest_view(&mut t, &HashMap::from([(5, 77)]));
+        assert_eq!((t["liked"].clone(), t["liked_at"].clone()), (json!(true), json!(77)));
     }
 
     #[test]

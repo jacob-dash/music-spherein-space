@@ -18,7 +18,14 @@ pub fn spawn_workers(app: Arc<App>) {
         let app = app.clone();
         tokio::spawn(async move {
             loop {
-                let job = { db::claim_job(&app.db.lock().unwrap()).ok().flatten() };
+                let job = match app.db.claim_job().await {
+                    Ok(j) => j,
+                    Err(e) => {
+                        log!("could not take a job: {e}");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                };
                 match job {
                     Some((id, meta)) => {
                         let started = Instant::now();
@@ -28,24 +35,22 @@ pub fn spawn_workers(app: Arc<App>) {
                         };
                         // yt-dlp's and ffmpeg's messages can name folders on this PC; the error goes to /api/jobs.
                         let r = r.map_err(|e| crate::scrub(&app, &e));
-                        let c = app.db.lock().unwrap();
-                        match r {
+                        let saved = match r {
                             Ok(Outcome::Track(t)) => {
-                                let _ = c.execute("UPDATE jobs SET status='done', progress=1, track_id=?2, finished_at=?3 WHERE id=?1",
-                                    rusqlite::params![id, t, db::now()]);
                                 log!("job {id} done in {:.1}s -> track {t}", started.elapsed().as_secs_f64());
+                                app.db.job_done(id, t).await
                             }
                             Ok(Outcome::Expanded(note)) => {
-                                let _ = c.execute("UPDATE jobs SET status='expanded', progress=1, error=?2, finished_at=?3 WHERE id=?1",
-                                    rusqlite::params![id, note, db::now()]);
+                                let s = app.db.job_expanded(id, &note).await;
                                 app.notify.notify_waiters();
+                                s
                             }
                             Err(e) => {
                                 log!("job {id} failed: {e}");
-                                let _ = c.execute("UPDATE jobs SET status='failed', error=?2, finished_at=?3 WHERE id=?1",
-                                    rusqlite::params![id, e, db::now()]);
+                                app.db.job_failed(id, &e).await
                             }
-                        }
+                        };
+                        if let Err(e) = saved { log!("job {id}: could not save its result: {e}"); }
                     }
                     None => {
                         let _ = tokio::time::timeout(Duration::from_secs(30), app.notify.notified()).await;
@@ -134,8 +139,8 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
     if kind == "match" {
         let (artist, title) = (s(&meta, "artist").unwrap_or_default(), s(&meta, "title").unwrap_or_default());
         let dur = meta["duration"].as_f64().unwrap_or(0.0);
-        if let Some(t) = library_match(app, &artist, &title, dur) {
-            if let Some(p) = playlist { let _ = db::add_to_playlist(&app.db.lock().unwrap(), p, &[t]); }
+        if let Some(t) = library_match(app, &artist, &title, dur).await {
+            if let Some(p) = playlist { let _ = app.db.add_to_playlist(p, &[t]).await; }
             return Ok(Outcome::Track(t));
         }
         let song = crate::ytm::best_match(&app.http, &artist, &title, dur)
@@ -149,7 +154,7 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
         if s(&meta, "cover").is_none() {
             meta["cover"] = json!(song.cover);
         }
-        let _ = app.db.lock().unwrap().execute("UPDATE jobs SET meta=?2 WHERE id=?1", rusqlite::params![id, meta.to_string()]);
+        let _ = app.db.set_meta(id, &meta).await;
     }
 
     let (url, source_id) = if let Some(v) = s(&meta, "video_id") {
@@ -160,7 +165,7 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
         crate::net::check_public(&u).await?;
         let probe = ytdlp_json(app, &["--flat-playlist", "-J", "--", &u]).await?;
         if probe["_type"].as_str() == Some("playlist") {
-            return expand(app, &meta, &probe, playlist);
+            return expand(app, &meta, &probe, playlist).await;
         }
         let sid = match (s(&probe, "extractor_key"), s(&probe, "id")) {
             (Some(k), Some(i)) if k.starts_with("Youtube") => Some(format!("yt:{i}")),
@@ -174,10 +179,10 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
     };
 
     if let Some(sid) = &source_id {
-        let existing = db::track_by_source(&app.db.lock().unwrap(), sid).map_err(|e| e.to_string())?;
+        let existing = app.db.track_by_source(sid).await.map_err(|e| e.to_string())?;
         if let Some(t) = existing {
             if let Some(p) = playlist {
-                let _ = db::add_to_playlist(&app.db.lock().unwrap(), p, &[t.id]);
+                let _ = app.db.add_to_playlist(p, &[t.id]).await;
             }
             return Ok(Outcome::Track(t.id));
         }
@@ -190,29 +195,26 @@ async fn run(app: &Arc<App>, id: i64, meta: &Value) -> Result<Outcome, String> {
     drop(tmp);
     let track = r?;
     if let Some(p) = playlist {
-        let _ = db::add_to_playlist(&app.db.lock().unwrap(), p, &[track]);
+        let _ = app.db.add_to_playlist(p, &[track]).await;
     }
     Ok(Outcome::Track(track))
 }
 
 /// A track already in the library with the same artist and title (and length, when known).
-fn library_match(app: &App, artist: &str, title: &str, duration: f64) -> Option<i64> {
+async fn library_match(app: &App, artist: &str, title: &str, duration: f64) -> Option<i64> {
     let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let (na, nt) = (norm(artist.split(", ").next().unwrap_or(artist)), norm(title));
-    let c = app.db.lock().unwrap();
-    let mut q = c.prepare("SELECT id, artist, title, duration FROM tracks").ok()?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?))).ok()?;
-    let found = rows.filter_map(Result::ok)
+    let rows = app.db.track_names().await.ok()?;
+    let found = rows.into_iter()
         .find(|(_, a, t, d)| norm(t) == nt && norm(a).contains(&na) && (duration <= 0.0 || (d - duration).abs() < 4.0))
         .map(|r| r.0);
     found
 }
 
-fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) -> Result<Outcome, String> {
+async fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) -> Result<Outcome, String> {
     let entries = probe["entries"].as_array().cloned().unwrap_or_default();
-    let c = app.db.lock().unwrap();
     // Bounded by the page size cap and by the room left in the queue.
-    let room = (db::MAX_QUEUED - db::active_jobs(&c).map_err(|e| e.to_string())?).max(0) as usize;
+    let room = (db::MAX_QUEUED - app.db.active_jobs().await.map_err(|e| e.to_string())?).max(0) as usize;
     let limit = MAX_EXPAND.min(room);
     if limit == 0 {
         return Err(format!("the download queue is full ({} at most); try again when it has emptied", db::MAX_QUEUED));
@@ -221,7 +223,7 @@ fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) ->
     if playlist.is_none() && meta["new_playlist"].as_bool() == Some(true) {
         let name = s(probe, "title").unwrap_or_else(|| "Imported".into());
         let name = name.strip_prefix("Album - ").unwrap_or(&name).to_string();
-        playlist = Some(db::create_playlist(&c, &name).map_err(|e| e.to_string())?);
+        playlist = Some(app.db.create_playlist(&name).await.map_err(|e| e.to_string())?);
     }
     let album = s(probe, "title").and_then(|t| t.strip_prefix("Album - ").map(String::from));
     let mut count = 0;
@@ -239,7 +241,7 @@ fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) ->
                 }
             }
         }
-        db::add_job(&c, &m).map_err(|e| e.to_string())?;
+        app.db.add_job(&m).await.map_err(|e| e.to_string())?;
         count += 1;
     }
     let left = entries.len().saturating_sub(count);
@@ -303,8 +305,7 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
                 if let Ok(x) = p.trim().trim_end_matches('%').trim().parse::<f64>() {
                     if last.elapsed() > Duration::from_millis(700) {
                         last = Instant::now();
-                        let _ = app.db.lock().unwrap().execute("UPDATE jobs SET progress=?2 WHERE id=?1",
-                            rusqlite::params![id, (x / 100.0 * 0.85).min(0.85)]);
+                        let _ = app.db.set_progress(id, (x / 100.0 * 0.85).min(0.85)).await;
                     }
                 }
             } else if let Some(f) = l.strip_prefix("FILE ") {
@@ -323,7 +324,7 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
     }
     let src = file.filter(|f| f.exists()).ok_or("yt-dlp finished without a file")?;
     let info: Value = std::fs::read(tmp.join("src.info.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    set_progress(app, id, 0.88);
+    set_progress(app, id, 0.88).await;
 
     // 2. what we have
     let probe = ffprobe(app, &src).await?;
@@ -393,7 +394,7 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
         return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("failed")));
     }
     move_file(&staged, &dest).await?;
-    set_progress(app, id, 0.93);
+    set_progress(app, id, 0.93).await;
 
     // 5. cover: one cover.jpg per album folder, one per track for singles
     let cover_path = if album.is_empty() { dest.with_extension("jpg") } else { dir.join("cover.jpg") };
@@ -417,7 +418,7 @@ async fn fetch_and_store(app: &Arc<App>, id: i64, url: &str, source_id: Option<S
         source: s(&info, "extractor_key").unwrap_or_else(|| "upload".into()).to_lowercase(),
         source_id, source_url: Some(src_url),
     };
-    let r = db::insert_track(&app.db.lock().unwrap(), &t);
+    let r = app.db.insert_track(&t).await;
     match r {
         Ok(id) => Ok(id),
         Err(e) => {
@@ -461,8 +462,8 @@ fn album_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && (a.contains(&b) || b.contains(&a))
 }
 
-fn set_progress(app: &App, id: i64, p: f64) {
-    let _ = app.db.lock().unwrap().execute("UPDATE jobs SET progress=?2 WHERE id=?1", rusqlite::params![id, p]);
+async fn set_progress(app: &App, id: i64, p: f64) {
+    let _ = app.db.set_progress(id, p).await;
 }
 
 pub struct Probe {

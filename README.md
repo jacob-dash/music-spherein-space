@@ -9,7 +9,7 @@ audio once, then play it from any browser (or the home screen) behind the sphere
 browser ─► Cloudflare ─► cloudflared ─► sphere-auth :8700 (enforce) ─► sphere-music :8860
                                                                         ├ YouTube Music search (its web API)
                                                                         ├ yt-dlp ─► ffmpeg -c copy ─► library folder
-                                                                        └ SQLite index (music.db)
+                                                                        └ PostgreSQL index (DATABASE_URL)
 ```
 
 ## What it does
@@ -53,6 +53,27 @@ Missing album, track number, year or cover are filled from Deezer's public catal
 ```
 
 Plain files any player can open. `MUSIC_LIBRARY` and `SPHERE_MUSIC_DATA` override the folders.
+
+## Index and the cluster (since 2026-12-09)
+
+The index lives in PostgreSQL (database `music`, `DATABASE_URL`; on Windows, without that variable,
+the `DATABASE_URL` line of `Infrastructure\data\sphere-k8s\secrets\music.env`). TLS through rustls
+with the cluster CA named by `sslrootcert`. Schema: numbered migrations in `src/db.rs`, applied at
+start under an advisory lock (`schema_migrations`). Track and cover paths are stored relative to the
+library, so the same rows serve the Windows exe and the pod. If the database can't be reached the
+server still starts, answers `/healthz` 503 and retries; it never starts on an empty index.
+
+- **Old index:** `cargo build --release --features legacy`, then
+  `sphere-music --import-legacy <data folder> [--mirror] [--rename]` (idempotent upserts that keep
+  ids; `--mirror` also deletes rows not in the file; `--rename` makes `music.db`
+  `music.before-postgres.db` once the counts match).
+- **Cluster:** `Dockerfile` (distroless, non-root; static ffmpeg, yt-dlp's Linux build and QuickJS
+  for YouTube's challenges, downloads checked by `scripts/fetch-tools.py`), manifests and scripts in
+  `sphere-server\k8s` (`apps/music`, `apply-music.sh`, `cutover-music.ps1`). In a pod the library is
+  mounted from Windows at `/library`; only a loopback peer is "this PC", which there means
+  `sk -n sphere port-forward svc/music 8860:8860` (plus `X-Music-Token`).
+- Tests that touch PostgreSQL run with `MUSIC_TEST_DATABASE_URL` set to a URL selecting the
+  `music_test` schema (`...&options=-c%20search_path%3Dmusic_test`); they empty what they see.
 
 ## Running it
 

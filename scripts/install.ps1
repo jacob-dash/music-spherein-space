@@ -12,6 +12,12 @@ $bin = Join-Path $data 'bin'
 $dist = Join-Path $root 'dist'
 $exe = Join-Path $dist 'sphere-music.exe'
 New-Item -ItemType Directory -Force $bin, $dist | Out-Null
+# Since 2026-12-09 this source keeps the index in PostgreSQL. While music.db is still the live index,
+# installing it would start on an incomplete database: move the data first (the cluster cutover
+# imports it: sphere-server\k8s\scripts\cutover-music.ps1).
+if (Test-Path (Join-Path $data 'music.db')) {
+  throw 'music.db has not been imported into PostgreSQL yet: run sphere-server\k8s\scripts\cutover-music.ps1 (or sphere-music --import-legacy) first'
+}
 
 Push-Location $root
 try { cargo build --release; if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' } } finally { Pop-Location }

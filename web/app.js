@@ -498,6 +498,7 @@ let pollTimer = null, lastDone = -1;
 function pollSoon() { clearTimeout(pollTimer); pollTimer = setTimeout(poll, 800); }
 async function poll() {
   clearTimeout(pollTimer);
+  if (S.guest) return;   // download history is the owner's (the server refuses it to guests)
   try {
     const j = await api('/api/jobs');
     S.jobs = j.jobs;

@@ -94,20 +94,20 @@ mod tests {
     fn ids_come_from_a_list_or_the_gateway_config() {
         assert_eq!(parse_list(" 12, 34 x5 ,,56 "), vec!["12", "34", "56"]);
         assert!(parse_list("").is_empty());
-        assert_eq!(from_config("\u{feff}{\"allowedGithubIds\": [121268690, \"7\", \"x\", -1]}"), vec!["121268690", "7"]);
+        assert_eq!(from_config("\u{feff}{\"allowedGithubIds\": [1234567, \"7\", \"x\", -1]}"), vec!["1234567", "7"]);
         assert!(from_config("{}").is_empty());
         assert!(from_config("not json").is_empty());
     }
 
     #[test]
     fn only_a_listed_sub_is_the_owner() {
-        let ids = vec!["121268690".to_string()];
-        assert!(sub_in(&json!({"sub": "121268690"}), &ids));
-        assert!(sub_in(&json!({"sub": 121268690}), &ids));
+        let ids = vec!["1234567".to_string()];
+        assert!(sub_in(&json!({"sub": "1234567"}), &ids));
+        assert!(sub_in(&json!({"sub": 1234567}), &ids));
         assert!(!sub_in(&json!({"sub": "1"}), &ids));
         assert!(!sub_in(&json!({"sub": ""}), &ids));
         assert!(!sub_in(&json!({}), &ids));
-        assert!(!sub_in(&json!({"sub": "121268690"}), &[]));
+        assert!(!sub_in(&json!({"sub": "1234567"}), &[]));
     }
 
     #[test]
