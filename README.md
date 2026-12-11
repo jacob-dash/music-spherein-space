@@ -1,138 +1,453 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/icon.svg" width="88" height="88" alt="">
+</p>
 
-# music.spherein.space
+<h1 align="center">music.spherein.space</h1>
 
-A private, Spotify-style music library: search YouTube Music's catalogue, download the
-audio once, then play it from any browser (or the home screen) behind the sphere-auth sign-in.
+<p align="center">
+  A private, Spotify-style music library: search YouTube Music, keep the original audio stream, and play it from any browser behind an SSO gateway.
+</p>
 
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2021_edition-000000?logo=rust&logoColor=white">
+  <img alt="axum" src="https://img.shields.io/badge/axum-0.8-000000">
+  <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-index-4169E1?logo=postgresql&logoColor=white">
+  <img alt="yt-dlp" src="https://img.shields.io/badge/yt--dlp-downloads-red">
+  <img alt="Docker" src="https://img.shields.io/badge/Docker-distroless-2496ED?logo=docker&logoColor=white">
+</p>
+
+`sphere-music` is a single Rust binary (about 5 MB, around 16 MB of RAM when idle) that serves a web
+player and a JSON API. You search YouTube Music's catalogue, and the server downloads the best audio
+stream the source offers with [yt-dlp](https://github.com/yt-dlp/yt-dlp) and stores it untouched
+(`ffmpeg -c copy`). The files are plain, tagged audio in an `Artist/Album/` folder tree that any
+player can open; the index (tracks, playlists, the download queue) lives in PostgreSQL.
+
+The server does no sign-in of its own. It sits behind the
+[sphere-auth gateway](https://github.com/jacob-dash/auth-spherein-space), which signs every request
+of a signed-in visitor with an Ed25519 assertion that this server checks.
+
+## Contents
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Audio quality](#audio-quality)
+- [Library layout](#library-layout)
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [API](#api)
+- [Access model](#access-model)
+- [Security notes and limits](#security-notes-and-limits)
+- [Development](#development)
+- [Deployment](#deployment)
+- [Importing an old SQLite index](#importing-an-old-sqlite-index)
+- [Project layout](#project-layout)
+- [Troubleshooting](#troubleshooting)
+- [Credits](#credits)
+
+## Features
+
+**Finding music**
+
+- Search songs and albums in YouTube Music's own catalogue (official audio, album track lists).
+  Results show which songs are already in the library or waiting in the queue.
+- Paste a link: YouTube and YouTube Music videos, playlists and albums, SoundCloud and Bandcamp.
+- Import **Spotify** and **Deezer** playlists, albums or tracks. Each song is matched on YouTube Music
+  by artist, title and length. Spotify's embed page lists up to 100 songs of a playlist; Deezer's API
+  up to 500. Deezer short links (`link.deezer.com`) must be opened in a browser first and the full
+  `deezer.com/track|album|playlist` address pasted.
+- Songs already in the library or already queued are reused, never downloaded twice.
+- Upload your own files by dragging them anywhere onto the page: FLAC, ALAC, WAV, MP3, Opus, AAC,
+  AIFF, WavPack, APE, WebM and MKA, kept byte for byte (up to 2 GB per file).
+
+**Playing**
+
+- **Play before it is downloaded**: a song clicked in search or on a YouTube Music album starts at once
+  through YouTube's embedded player (hidden), while the server downloads it ahead of everything else
+  queued. When the file lands, playback moves to the local copy at the same position. If YouTube will
+  not embed a song, it starts as soon as the download finishes.
+- Queue, shuffle, repeat, liked songs, play counts, albums and artists.
+- Playlists: drag to reorder, drag songs onto a playlist in the sidebar, or turn an imported
+  album or playlist into a new playlist.
+- Lock-screen and media-key controls (Media Session API).
+- Loudness levelling towards -14 LUFS (only ever turns loud tracks down).
+- Keyboard: <kbd>Space</kbd> play/pause, <kbd>Shift</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> seek 10 s,
+  <kbd>Ctrl</kbd> or <kbd>Alt</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> previous/next, <kbd>/</kbd> search,
+  <kbd>Esc</kbd> close menus and the full player.
+- Installable to a phone's home screen (web app manifest).
+
+**Library**
+
+- Edit tags (title, artist, album, album artist, track number, year) and delete tracks from the page.
+- Missing album, track number, year or cover are filled in from Deezer's public catalogue.
+- One cover per album (up to 1200 px), saved beside the files.
+
+## How it works
+
+```mermaid
+flowchart LR
+    B[Browser or<br/>home-screen app] -->|HTTPS| G[SSO gateway<br/>sphere-auth]
+    G -->|X-Sphere-Auth v2| S[sphere-music<br/>:8860]
+    S -->|search, albums| Y[YouTube Music<br/>web API]
+    S -->|playlist import| SP[Spotify embed /<br/>Deezer API]
+    S -->|jobs| Q[(PostgreSQL<br/>index + queue)]
+    S -->|2 workers| D[yt-dlp]
+    D -->|via public-only proxy| N[Internet]
+    D --> F[ffmpeg -c copy<br/>ffprobe, EBU R128]
+    F --> L[(Library folder<br/>Artist/Album/*.opus)]
+    S -->|stream with HTTP ranges| L
 ```
-browser ─► Cloudflare ─► cloudflared ─► sphere-auth :8700 (enforce) ─► sphere-music :8860
-                                                                        ├ YouTube Music search (its web API)
-                                                                        ├ yt-dlp ─► ffmpeg -c copy ─► library folder
-                                                                        └ PostgreSQL index (DATABASE_URL)
-```
 
-## What it does
+1. The gateway signs each request of a signed-in visitor. The server checks the assertion and the
+   owner allowlist (see [Access model](#access-model)).
+2. A download becomes a row in the `jobs` table. Two workers take jobs one at a time each.
+3. A worker runs yt-dlp for the best audio stream, ffmpeg moves it into a tagged file without
+   re-encoding, the cover is saved beside it, and the track's loudness is measured once.
+4. Streams are served from the library with HTTP range support, so seeking works.
 
-- **Search** songs and albums (YouTube Music's own catalogue: official audio, album track lists).
-  Results show what's already in the library.
-- **Play before it's downloaded**: clicking a song from search or a YouTube Music album plays it
-  straight away through YouTube's embedded player (hidden), while the server downloads it ahead of
-  anything else queued. When the file lands, playback moves to the local copy at the same spot.
-  If YouTube won't embed a song, it starts as soon as the download finishes.
-- **Paste a link**: YouTube / YouTube Music videos, playlists and albums, SoundCloud, Bandcamp.
-  **Spotify** and **Deezer** playlist, album or track links are imported by matching each
-  song on YouTube Music (artist, title, length; Spotify's page lists up to 100 songs of a playlist,
-  Deezer's API up to 500). Deezer short links (link.deezer.com) must be opened first and the full
-  address pasted. Songs already in the library or already waiting in the queue are reused, not
-  downloaded twice.
-- **Upload** your own files (drag and drop anywhere): FLAC, ALAC, WAV, MP3, Opus… kept byte-for-byte.
-- **Play**: queue, shuffle, repeat, liked songs, playlists (drag to reorder, drag songs onto a
-  playlist in the sidebar), albums, artists, play counts, lock-screen / media-key controls,
-  loudness levelling, keyboard (Space, Shift+←/→ seek, Ctrl+←/→ skip, `/` search).
-  Installable to a phone's home screen.
+Most of a download's 15 to 25 seconds is yt-dlp solving YouTube's player challenge; the transfer
+itself takes a second or two. yt-dlp needs a JavaScript runtime for that challenge: Node on
+Windows (found on `PATH`), QuickJS in the container image.
+
+Only one running copy runs downloads. It holds a PostgreSQL advisory lock (the leader lock); a second
+copy (for example during a rolling update) serves the site but leaves the queue alone until the lock
+is free.
 
 ## Audio quality
 
-Nothing is ever re-encoded. yt-dlp takes the best audio stream the source has (on YouTube that
-is Opus at roughly 130–160 kbit/s, format 251, the highest YouTube serves without Premium) and
-ffmpeg only moves it into a tagged file (`-c copy`), so the stored audio is bit-for-bit what the
-source sent. FLAC/ALAC uploads stay lossless. Each track's loudness (EBU R128) is measured once;
-the player turns loud tracks down towards -14 LUFS instead of compressing anything.
+Nothing is ever re-encoded. yt-dlp picks `bestaudio[acodec=opus]/bestaudio[acodec=flac]/bestaudio/best`.
+On YouTube that is Opus at roughly 130 to 160 kbit/s (format 251, the highest YouTube serves without
+Premium), and ffmpeg only moves it into a tagged file (`-c copy`), so the stored audio is bit for bit
+what the source sent. FLAC and ALAC uploads stay lossless.
 
-Browsers that can't play Opus or FLAC (older Safari) get a 256 kbit/s AAC copy made on first play
-and cached in `%LOCALAPPDATA%\sphere-music\cache`; the original file is untouched.
+Each track's loudness (EBU R128) is measured once. The player turns loud tracks down towards
+-14 LUFS instead of compressing anything.
 
-Missing album, track number, year or cover are filled from Deezer's public catalogue.
+Browsers that cannot play Opus or FLAC (older Safari) ask for `?fmt=aac`: a 256 kbit/s AAC copy is
+made on first play and cached in the data folder's `cache/` (at most 2 GB, least recently played
+removed first). The original file is untouched. Conversions are for the owner only, at most two run
+at once, and one song is never converted twice in parallel.
 
 ## Library layout
 
+```text
+<library>/
+  Daft Punk/Discovery/01 One More Time.opus
+  Daft Punk/Discovery/cover.jpg                (one cover per album, up to 1200 px)
+  Rick Astley/Singles/Rick Astley - Song.opus  (plus Song.jpg)
 ```
-%USERPROFILE%\Music\Sphere Music\
-  Daft Punk\Discovery\01 One More Time.opus
-  Daft Punk\Discovery\cover.jpg                (one cover per album, 1200 px)
-  Rick Astley\Singles\Rick Astley - Song.opus  (+ Song.jpg)
+
+Plain files any player can open. Tracks without an album go into `Singles`, tracks without an artist
+into `Unknown Artist`. Track and cover paths are stored relative to the library, so the same index
+rows work from a Windows install and from a container that mounts the library elsewhere.
+
+## Requirements
+
+- **PostgreSQL**, reachable through `DATABASE_URL`. TLS is on unless the URL says `sslmode=disable`,
+  and then the server needs the CA certificate (`sslrootcert=` in the URL, or `PGSSLROOTCERT`).
+- **yt-dlp** in `<data>/bin/` (`yt-dlp.exe` on Windows). The server never downloads it itself; see
+  [Troubleshooting](#troubleshooting).
+- **ffmpeg** and **ffprobe**, from `PATH` or `MUSIC_FFMPEG` / `MUSIC_FFPROBE`.
+- A JavaScript runtime for yt-dlp: Node on `PATH`, or `MUSIC_JS_RUNTIME`.
+- The **sphere-auth gateway** in front, with its public key readable by the server, and an owner
+  allowlist (`SPHERE_OWNER_IDS` or the gateway's `allowedGithubIds`).
+- To build: a Rust toolchain (the image uses Rust 1.99).
+
+> [!NOTE]
+> The public host name is fixed in the code (`HOST` in [`src/main.rs`](src/main.rs)) because the
+> gateway's assertion must name the site it was made for. A deployment under another name changes
+> that constant.
+
+## Quick start
+
+```sh
+# 1. Build
+cargo build --release
+
+# 2. Point it at PostgreSQL and the gateway
+export DATABASE_URL='postgresql://music:secret@db.example:5432/music?sslmode=verify-full&sslrootcert=/path/to/ca.crt'
+export SPHERE_AUTH_PUBLIC_KEY_FILE=/path/to/signing.pub
+export SPHERE_OWNER_IDS=12345678          # your GitHub user id
+export MUSIC_LIBRARY="$HOME/Music/Sphere Music"
+export SPHERE_MUSIC_DATA="$HOME/.local/share/sphere-music"
+
+# 3. Put yt-dlp where the server looks for it
+mkdir -p "$SPHERE_MUSIC_DATA/bin"
+curl -L -o "$SPHERE_MUSIC_DATA/bin/yt-dlp" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux
+chmod +x "$SPHERE_MUSIC_DATA/bin/yt-dlp"
+
+# 4. Run (listens on 127.0.0.1:8860)
+./target/release/sphere-music
+curl http://127.0.0.1:8860/healthz         # {"ok":true} once the database answered
 ```
 
-Plain files any player can open. `MUSIC_LIBRARY` and `SPHERE_MUSIC_DATA` override the folders.
+The schema is created on first start (numbered migrations in [`src/db.rs`](src/db.rs), applied under
+an advisory lock and recorded in `schema_migrations`). If the database cannot be reached the server
+still starts, answers `/healthz` with 503 and keeps retrying; it never starts on an empty index.
 
-## Index and the cluster (since 2026-12-09)
+On Windows, [`scripts/install.ps1`](scripts/install.ps1) builds the release binary into `dist/`,
+fetches a pinned yt-dlp release (checked against the SHA-256 kept in the script), and registers a
+scheduled task that starts the server at logon and every minute when it is not running. Release
+builds on Windows have no console window and log to a file.
 
-The index lives in PostgreSQL (database `music`, `DATABASE_URL`; on Windows, without that variable,
-the `DATABASE_URL` line of `Infrastructure\data\sphere-k8s\secrets\music.env`). TLS through rustls
-with the cluster CA named by `sslrootcert`. Schema: numbered migrations in `src/db.rs`, applied at
-start under an advisory lock (`schema_migrations`). Track and cover paths are stored relative to the
-library, so the same rows serve the Windows exe and the pod. If the database can't be reached the
-server still starts, answers `/healthz` 503 and retries; it never starts on an empty index.
+## Configuration
 
-- **Old index:** `cargo build --release --features legacy`, then
-  `sphere-music --import-legacy <data folder> [--mirror] [--rename]` (idempotent upserts that keep
-  ids; `--mirror` also deletes rows not in the file; `--rename` makes `music.db`
-  `music.before-postgres.db` once the counts match).
-- **Cluster:** `Dockerfile` (distroless, non-root; static ffmpeg, yt-dlp's Linux build and QuickJS
-  for YouTube's challenges, downloads checked by `scripts/fetch-tools.py`), manifests and scripts in
-  `sphere-server\k8s` (`apps/music`, `apply-music.sh`, `cutover-music.ps1`). In a pod the library is
-  mounted from Windows at `/library`; only a loopback peer is "this PC", which there means
-  `sk -n sphere port-forward svc/music 8860:8860` (plus `X-Music-Token`).
-- Tests that touch PostgreSQL run with `MUSIC_TEST_DATABASE_URL` set to a URL selecting the
-  `music_test` schema (`...&options=-c%20search_path%3Dmusic_test`); they empty what they see.
+All settings are environment variables.
 
-## Running it
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | none (required) | PostgreSQL connection string. `sslmode=disable` turns TLS off; any other mode means TLS with full certificate and host name checks. `sslrootcert=` names the CA file. |
+| `SPHERE_MUSIC_DB_ENV` | a fixed path under the user profile | When `DATABASE_URL` is not set: a file whose `DATABASE_URL=` line is used. |
+| `PGSSLROOTCERT` | none | CA file when the URL has no `sslrootcert`. |
+| `SPHERE_MUSIC_PORT` | `8860` | Port to listen on. |
+| `SPHERE_MUSIC_BIND` | `127.0.0.1` | Address to listen on (`0.0.0.0` in the container image). |
+| `MUSIC_LIBRARY` | `%USERPROFILE%\Music\Sphere Music` | The library folder. |
+| `SPHERE_MUSIC_DATA` | `%LOCALAPPDATA%\sphere-music` | Data folder: logs, `local-token.txt`, `bin/`, `cache/`. |
+| `SPHERE_MUSIC_TMP` | `<data>/tmp` | Working folder for downloads and uploads. |
+| `SPHERE_MUSIC_LOG` | file | `stdout` logs to standard output instead of daily files. |
+| `MUSIC_FFMPEG` / `MUSIC_FFPROBE` | from `PATH` | Tool paths. On Windows a Chocolatey shim on `PATH` is skipped in favour of the real executable, so a timed-out ffmpeg is really stopped. |
+| `MUSIC_JS_RUNTIME` | `node:<path>` if Node is on `PATH` | yt-dlp's `--js-runtimes` value, for example `quickjs:/usr/local/bin/qjs`. |
+| `MUSIC_YTDLP_SEED` | none | A yt-dlp binary copied into `<data>/bin` when none is there yet (the image uses it). |
+| `MUSIC_LOCAL_TOKEN` | generated | The local write token (at least 32 hex characters). Otherwise read from, or written to, `<data>/local-token.txt` (owner-only permissions). |
+| `SPHERE_AUTH_PUBLIC_KEY_FILE` | `%LOCALAPPDATA%\sphere-auth\signing.pub` | The gateway's Ed25519 public key (PEM). Read again whenever the file changes. |
+| `SPHERE_OWNER_IDS` | none | GitHub user ids allowed in, separated by commas or spaces. |
+| `SPHERE_AUTH_DIR` | none | Folder holding the gateway's `sphere.config.json`; its `allowedGithubIds` is used when `SPHERE_OWNER_IDS` is not set. |
+| `MUSIC_TEST_DATABASE_URL` | none | Database for the PostgreSQL tests (see [Development](#development)). |
+| `MUSIC_LEGACY_LIBRARY` | none | Extra old library prefixes (separated by `;`) for the SQLite importer. |
 
-| | |
+Owner ids come from `SPHERE_OWNER_IDS`, else from `allowedGithubIds` in `SPHERE_AUTH_DIR/sphere.config.json`,
+else from an `auth-spherein-space/sphere.config.json` found in a folder above the executable. The file is
+re-read when it changes. If nothing readable names an owner, nobody gets in (never everybody).
+
+Fixed limits, in the code:
+
+| Limit | Value |
 | --- | --- |
-| Service | scheduled task **SphereMusic** (`scripts/install.ps1` builds, installs and registers it). It starts the exe directly at logon and **every minute if it is not running** |
-| Binary | `dist\sphere-music.exe` in this project (Rust, windowed build with no console, about 5 MB, ~16 MB RAM idle) |
-| Tools | `yt-dlp.exe` in `%LOCALAPPDATA%\sphere-music\bin`: the installer fetches a pinned release, checked against the SHA-256 kept in the script; it updates itself daily (`yt-dlp -U`). Uses Node for YouTube's player script. ffmpeg/ffprobe from `PATH` |
-| Data | `%LOCALAPPDATA%\sphere-music\`: `server-YYYY-MM-DD.log` (one per day, 14 kept), `local-token.txt` (owner-only), `cache\`, `tmp\`; the index is in PostgreSQL |
-| Gateway | `music.spherein.space` in sphere-auth's `sphere.config.json`, `enforce` (icons and manifest open) |
-| Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- music.spherein.space` (or `node scripts/tunnel-add.mjs remove music.spherein.space`; one ingress rule + DNS record, other hosts probed before and after, rolled back if any gets worse) |
-| Status | `music` entry in Nova's `config.json` `services`: shown on status.spherein.space; Nova's repair loop opens a repair job if it stays down past the task's own restarts |
+| Jobs waiting or running | 200 |
+| Entries taken from one playlist page | 500 |
+| Download workers | 2 |
+| Free disk space required to download, upload or convert | 5 GB |
+| Upload size per file | 2 GB |
+| AAC cache | 2 GB |
+| Starts per job before it is marked failed | 3 |
+| Guest searches and album lookups | 30 per minute, all guests together |
+| Open connections | 512 |
+| Request head read timeout | 30 s |
+| Time to the response head (except uploads and streams) | 120 s |
 
-The server binds 127.0.0.1 only. Requests with the music host must carry the gateway's
-`X-Sphere-Auth` header, **v2 only** (Ed25519, checked against `%LOCALAPPDATA%\sphere-auth\signing.pub`,
-re-read whenever the gateway rewrites it on start; the assertion must name `music.spherein.space`
-itself, whatever `Host` the request claims). The gateway's site entry has `"assertion": "v2"`.
-**Guest links** (`amr: ["guest"]`) can browse, play and like songs; every other write (downloads,
-uploads, deletes, tag edits, playlists, the queue) gets a 403, and the page hides those controls.
-Loopback requests (`Host: 127.0.0.1`, with no forwarding headers) come from this PC and may read;
-loopback writes also need `X-Music-Token` with the token in `%LOCALAPPDATA%\sphere-music\local-token.txt`
-(made on first start; nothing local writes to the API today). Writes must carry the exact `Origin`
-of the address they were sent to (only local tools without an `Origin` are excused), and streams
-and covers refuse cross-site requests (`Sec-Fetch-Site`), so other websites cannot post to it or
-make it transcode.
+## API
 
-Limits: links must be YouTube / YouTube Music, SoundCloud, Bandcamp, Spotify or Deezer (for
-everyone; yt-dlp runs with `--use-extractors default,-generic`); at most 200 jobs waiting and 500
-entries taken from one playlist page; nothing is downloaded, uploaded or transcoded with less than
-5 GB free; the AAC cache is trimmed to 2 GB (least recently played first); every ffmpeg, ffprobe
-and yt-dlp run has a time limit and is killed when it runs out (the real ffmpeg.exe is used, not
-Chocolatey's shim, so nothing is left running); a job that was running when the server stopped
-three times is marked failed instead of being started again (a clean stop, SIGTERM or Ctrl-C,
-hands running downloads back to the queue without counting them; in the image tini is PID 1).
-Only one copy runs downloads: it holds a PostgreSQL advisory lock, and a second copy (the Windows
-exe next to the pod, a rollout overlap) serves the site but leaves the queue alone. yt-dlp, ffmpeg
-and ffprobe start with a clean environment (no database URL or local token). API keys
-(`amr: ["api"]`) can only read; guest links share 30 searches a minute. Job errors shown in the page have
-this PC's folder names removed. If `yt-dlp.exe` goes missing it is not fetched by the server (that
-is what Defender flagged once); rerun the installer.
+All routes except the open ones need a signed-in visitor (see [Access model](#access-model)).
+Answers are JSON; errors are `{"error": "..."}`.
 
-Pasted links and cover URLs may only name public internet addresses (`src/net.rs`): private,
-loopback and link-local addresses are refused before yt-dlp runs, and the server's own HTTP
-client refuses them on every lookup and redirect. yt-dlp's own traffic, redirects included, goes
-through a small proxy inside the server that connects only to public addresses. Uploads and
-downloads must be real audio containers (playlist formats such as HLS are rejected, and ffmpeg
-may only open local files). The page loads no outside scripts (`script-src 'self'`): the
-play-before-download player talks to YouTube's embed with `postMessage`.
+<details>
+<summary><strong>Routes</strong></summary>
 
-Restart: stop `sphere-music.exe`, then `schtasks /Run /TN SphereMusic`. After code changes:
-`powershell -File scripts\install.ps1`.
+| Method | Path | Who | Purpose |
+| --- | --- | --- | --- |
+| GET | `/healthz` | open | `{"ok":bool}`; signed-in callers also get `tracks`, `queue`, `yt_dlp`, `database`. 503 until the database answers and yt-dlp is present. |
+| GET | `/`, `/app.js`, `/style.css`, ... | signed in | The web player (embedded in the binary). |
+| GET | `/manifest.json`, `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`, `/favicon.ico` | open | Web app manifest and icons. |
+| GET | `/api/state` | signed in | All tracks, playlists, active job count, library size, current user. |
+| PATCH | `/api/tracks/{id}` | owner; guests only `liked` | Like, or edit tags (`title`, `artist`, `album`, `album_artist`, `track_no`, `year`). |
+| DELETE | `/api/tracks/{id}` | owner | Delete a track, its file, cached copy and an unused cover. |
+| POST | `/api/tracks/{id}/play` | signed in | Count a play (ignored for guests). |
+| GET | `/api/search?q=&type=albums` | signed in | Search YouTube Music songs (default) or albums. |
+| GET | `/api/album/{browseId}` | signed in | A YouTube Music album with its tracks. |
+| POST | `/api/download` | owner | Queue one song (`video_id` plus names) or a link (`url`). Optional `playlist_id`, `new_playlist`, `now` (play-before-download: jumps the queue). |
+| POST | `/api/download/album` | owner | Queue an album (`browse_id`, optional `video_ids`, `playlist_id`, `new_playlist`). |
+| GET | `/api/jobs` | owner | The download queue and history. |
+| POST | `/api/jobs/clear` | owner | Remove finished and failed jobs from the list. |
+| POST | `/api/jobs/{id}/retry` | owner | Retry a failed job. |
+| DELETE | `/api/jobs/{id}` | owner | Remove a job that is not running. |
+| GET | `/api/playlists` | signed in | List playlists. |
+| POST | `/api/playlists` | owner | Create one (`name`, optional `track_ids`). |
+| GET | `/api/playlists/{id}` | signed in | A playlist with its tracks. |
+| PATCH | `/api/playlists/{id}` | owner | Rename (`name`) or describe (`description`). |
+| DELETE | `/api/playlists/{id}` | owner | Delete a playlist (not its tracks). |
+| POST | `/api/playlists/{id}/tracks` | owner | Add `track_ids`. |
+| DELETE | `/api/playlists/{id}/entries/{entry}` | owner | Remove one entry. |
+| POST | `/api/playlists/{id}/move` | owner | Move `entry` before `before` (or to the end when `before` is null). |
+| POST | `/api/upload` | owner | Multipart upload of audio files (bodies up to 4 GiB in all, 2 GB per file). |
+| GET | `/stream/{id}[?fmt=aac]` | signed in | The stored file with HTTP ranges; `fmt=aac` converts once for browsers without Opus/FLAC (owner only). |
+| GET | `/cover/{id}` | signed in | The track's cover image. |
 
-**Windows Defender:** on 2026-12-07 Defender's ML heuristic quarantined an earlier copy as
-`Trojan:Win32/Bearfoos.A!ml` (a false positive) while it ran from AppData, launched hidden through
-wscript/cmd and downloading `yt-dlp.exe` itself. The install now runs from the project folder, is
-started directly by the task and leaves downloading yt-dlp to the installer. If the exe ever goes
-missing, check `Get-MpThreatDetection`, then rerun the installer.
+"Owner" here means a signed-in owner session or a local request with the token; guests and API keys
+get 403 on every write.
 
-Download one thing at a time per worker, two workers. Most of a download's ~15–25 s is yt-dlp
-solving YouTube's player challenge; the transfer itself takes a second or two.
+</details>
+
+## Access model
+
+| Caller | How it is recognised | What it may do |
+| --- | --- | --- |
+| **Owner** | `Host` is the public name, a valid v2 `X-Sphere-Auth` assertion that names that host, and its `sub` is an allowed owner id | Everything |
+| **Guest link** | Same, with `"guest"` in the assertion's `amr` (guest links carry the owner's `sub`) | Browse, play and like songs. Likes go to a separate guest set; plays are not counted; the owner's play counts, last-played times and likes are hidden. Searches share a budget of 30 per minute. No downloads, job list, uploads, tag edits or playlist changes, and no AAC conversions. |
+| **API key** | `"api"` in `amr` (keys made at the gateway's API host) | Read only |
+| **This machine** | `Host` is `127.0.0.1` or `localhost`, the connection comes from a loopback address, and no forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-*`, `Via`) is present | Read. Writes also need the `X-Music-Token` header with the local token. |
+
+The assertion format is `v2.<base64url payload>.<base64url Ed25519 signature>`, valid for about 60 s.
+v1 assertions and payloads without `amr` are refused. The verifier ([`src/sphere_auth.rs`](src/sphere_auth.rs))
+is generated from the gateway repository's `clients/` folder; change it there, not here.
+
+In a container the only loopback peer is a `kubectl port-forward`; the gateway and other pods come
+from pod addresses and are never "this machine", whatever `Host` they send.
+
+## Security notes and limits
+
+- **Cross-site requests**: writes must carry the exact `Origin` of the address they were sent to
+  (only local tools without an `Origin` are excused, and they need the token). Streams and covers
+  refuse `Sec-Fetch-Site: cross-site|same-site`, so other sites cannot embed them or make the server
+  convert. A loopback request that a browser marks as coming from another site is nobody.
+- **Outbound addresses** ([`src/net.rs`](src/net.rs)): pasted links and cover URLs may only name
+  public internet addresses. Private, loopback, link-local, carrier-grade NAT and tunnelled IPv6
+  ranges are refused before yt-dlp runs; the server's own HTTP client refuses them on every lookup
+  and redirect; and all of yt-dlp's traffic, redirects included, goes through a small proxy inside
+  the server that connects only to public addresses.
+- **Link sources**: only YouTube / YouTube Music, SoundCloud, Bandcamp, Spotify and Deezer (for
+  everyone, the owner included). yt-dlp runs with `--use-extractors default,-generic`.
+- **Media checks**: uploads and downloads must be real audio containers; playlist formats such as HLS
+  are refused, and ffmpeg may only open local files (`-protocol_whitelist file`).
+- **Tools**: yt-dlp, ffmpeg and ffprobe start with a cleared environment (an allowlist of basic
+  variables), so they never see `DATABASE_URL` or the local token. Every run has a time limit and is
+  killed when it runs out (yt-dlp download 20 min, remux 10 min, loudness 5 min, AAC conversion 15 min).
+- **Restarts**: a clean stop (SIGTERM or Ctrl-C) hands running downloads back to the queue without
+  counting them. A job that was running when the server stopped three times is marked failed instead
+  of being started again.
+- **Errors**: job errors shown in the page have local folder names replaced (`<data>`, `<library>`, `~`);
+  internal errors go to the log only.
+- **Headers**: a strict Content-Security-Policy (`script-src 'self'`, no outside scripts; the
+  play-before-download player talks to YouTube's embed with `postMessage`), `X-Frame-Options: DENY`,
+  `nosniff`, `no-referrer`, `noindex`.
+
+## Development
+
+```sh
+cargo build                 # debug build (keeps a console on Windows)
+cargo build --release       # optimised, LTO, stripped
+cargo test                  # unit tests; the PostgreSQL ones skip without a test database
+```
+
+The PostgreSQL tests run when `MUSIC_TEST_DATABASE_URL` is set. The URL must select the `music_test`
+schema, because the tests empty every table they see:
+
+```sh
+MUSIC_TEST_DATABASE_URL='postgresql://u:p@localhost:5432/music?sslmode=disable&options=-c%20search_path%3Dmusic_test' cargo test
+```
+
+The web player is plain HTML, CSS and JavaScript in [`web/`](web), embedded into the binary at
+build time. `index.html` links `app.js` and `style.css` as `?v=<hash>` with a one-year immutable
+cache, so a rebuild is all a change needs.
+
+Contributions are welcome as issues or pull requests.
+
+## Deployment
+
+### Container image
+
+The [`Dockerfile`](Dockerfile) builds a distroless, non-root image (uid 65532) with:
+
+- the server (Rust, `cargo build --release --locked`),
+- static ffmpeg and ffprobe,
+- yt-dlp's standalone Linux build, QuickJS (for YouTube's challenges) and tini as PID 1, each
+  downloaded by [`scripts/fetch-tools.py`](scripts/fetch-tools.py) and checked against a pinned SHA-256.
+
+```sh
+docker build -t sphere-music .
+docker run --rm -p 8860:8860 \
+  -e DATABASE_URL='postgresql://...' \
+  -e SPHERE_OWNER_IDS=12345678 \
+  -e SPHERE_AUTH_PUBLIC_KEY_FILE=/keys/signing.pub \
+  -v /srv/music:/library -v sphere-music-data:/data \
+  -v /srv/keys:/keys:ro \
+  sphere-music
+```
+
+The image sets `SPHERE_MUSIC_BIND=0.0.0.0`, `SPHERE_MUSIC_DATA=/data`, `SPHERE_MUSIC_TMP=/work`,
+`SPHERE_MUSIC_LOG=stdout`, `MUSIC_LIBRARY=/library`, the tool paths, and `MUSIC_YTDLP_SEED`, so a fresh
+`/data` volume gets the bundled yt-dlp, which then updates itself daily there (`yt-dlp -U`). The
+build uses BuildKit cache mounts.
+
+### Kubernetes
+
+- Run **one replica**. A second copy is safe (the leader lock keeps it from downloading), but only
+  one copy downloads at a time anyway.
+- Mount the library at `/library` and a persistent volume at `/data`; give `/work` some scratch space.
+- Probes: `GET /healthz` (503 while the database is away or yt-dlp is missing).
+- SIGTERM: running downloads are handed back to the queue and the server exits within about 10 s.
+- Put the SSO gateway in front and reach the pod only through it; the pod trusts nothing but
+  the signed assertion.
+
+## Importing an old SQLite index
+
+Older versions kept the index in `music.db` (SQLite). The importer is only in builds with the
+`legacy` feature:
+
+```sh
+cargo build --release --features legacy
+sphere-music --import-legacy <old data folder> [--mirror] [--rename]
+```
+
+Rows are upserted by id, so running it again changes nothing and track, playlist and job numbers
+stay the same. Absolute paths inside the library become library-relative. `--mirror` also deletes
+PostgreSQL rows that are not in the SQLite file; `--rename` renames `music.db` to
+`music.before-postgres.db` once the counts match.
+
+## Project layout
+
+```text
+.
+├── Cargo.toml            crate metadata, dependencies, release profile
+├── Dockerfile            distroless image with ffmpeg, yt-dlp, QuickJS, tini
+├── assets/icon.svg       project icon
+├── scripts/
+│   ├── fetch-tools.py    image build: downloads yt-dlp, QuickJS, tini (SHA-256 checked)
+│   └── install.ps1       Windows: build, fetch a pinned yt-dlp, register a scheduled task
+├── src/
+│   ├── main.rs           server, routes, access guard, streaming, uploads, timeouts
+│   ├── db.rs             PostgreSQL pool, migrations, queries, leader lock
+│   ├── download.rs       job workers: yt-dlp, ffmpeg remux, covers, loudness, file naming
+│   ├── ytm.rs            YouTube Music search and album pages (its web API)
+│   ├── spotify.rs        Spotify playlist/album/track lists (embed page)
+│   ├── deezer.rs         Deezer lists and metadata lookups (public API)
+│   ├── net.rs            public-address checks, DNS filter, yt-dlp proxy
+│   ├── owners.rs         owner allowlist
+│   ├── sphere_auth.rs    gateway assertion verifier (generated, do not edit here)
+│   ├── sphere_kit.rs     shared helper (generated; not compiled into this binary)
+│   └── legacy.rs         SQLite importer (feature `legacy`)
+└── web/                  the player: index.html, app.js, style.css, manifest, icons
+```
+
+## Troubleshooting
+
+**`/healthz` answers 503.** Either the database is not reachable (the log says `database not ready`
+and retries with backoff up to 30 s) or yt-dlp is missing from `<data>/bin`.
+
+**`DATABASE_URL needs sslrootcert`.** TLS is on by default. Add `sslrootcert=<CA file>` to the URL,
+set `PGSSLROOTCERT`, or use `sslmode=disable` for a local database.
+
+**Every request answers 401.** Check that the gateway's public key file is readable, that the site's
+gateway entry issues v2 assertions for this exact host name, and that an owner id is configured.
+
+**yt-dlp is missing.** The server does not fetch it by design: on Windows, Defender's ML heuristic
+once flagged an earlier build as a trojan (a false positive) while it ran from an app-data folder,
+was launched hidden and downloaded `yt-dlp.exe` itself. Rerun `scripts/install.ps1` (Windows) or
+use the image, which seeds it. If the executable itself goes missing on Windows, check
+`Get-MpThreatDetection` first.
+
+**Downloads stay queued.** Another copy holds the leader lock (the log says so), or the database
+connection dropped; downloads resume when the lock is back.
+
+**YouTube downloads fail after a YouTube change.** yt-dlp updates itself once a day; the version in
+use is shown in `/healthz` for signed-in callers.
+
+## Credits
+
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) for downloads
+- [FFmpeg](https://ffmpeg.org/) for remuxing, probing, covers and loudness; static builds from
+  [mwader/static-ffmpeg](https://github.com/wader/static-ffmpeg)
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs) as yt-dlp's JavaScript runtime in the image
+- [tini](https://github.com/krallin/tini) as PID 1
+- [axum](https://github.com/tokio-rs/axum), [tokio](https://tokio.rs/),
+  [tokio-postgres](https://github.com/sfackler/rust-postgres) and [rustls](https://github.com/rustls/rustls)
+- [Deezer's public API](https://developers.deezer.com/api) for metadata and covers
