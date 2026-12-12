@@ -270,6 +270,11 @@ label.check input { accent-color: var(--accent); width: 16px; height: 16px; }
 .range:hover::-moz-range-track { background: linear-gradient(90deg, var(--accent) var(--p), #4a4742 var(--p)); }
 .range:hover::-webkit-slider-thumb, .range:active::-webkit-slider-thumb { opacity: 1; }
 .range:hover::-moz-range-thumb { opacity: 1; }
+/* No focus box on the sliders: it lingered around the seek bar after clicks and scripted play/pause. Keyboard
+   focus shows the thumb instead. */
+.range:focus, .range:focus-visible { outline: none; }
+.range:focus-visible::-webkit-slider-thumb { opacity: 1; }
+.range:focus-visible::-moz-range-thumb { opacity: 1; }
 .extra { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .extra .range { width: 110px; }
 .quality { margin-right: 4px; }
