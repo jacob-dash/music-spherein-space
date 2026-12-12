@@ -39,3 +39,7 @@ EXPOSE 8860
 # tini is PID 1: it passes SIGTERM on (the server hands running downloads back to the queue and exits)
 # and reaps orphaned tool processes, which the server itself would leave as zombies.
 ENTRYPOINT ["/usr/local/bin/tini", "--", "/app/sphere-music"]
+# Build identity for /healthz (scripts/build.sh in sphere-server/k8s passes it). It changes with every build, so it
+# comes last and busts no cached layer.
+ARG SPHERE_BUILD
+ENV SPHERE_BUILD=$SPHERE_BUILD

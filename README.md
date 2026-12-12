@@ -245,7 +245,7 @@ Answers are JSON; errors are `{"error": "..."}`.
 
 | Method | Path | Who | Purpose |
 | --- | --- | --- | --- |
-| GET | `/healthz` | open | `{"ok":bool}`; signed-in callers also get `tracks`, `queue`, `yt_dlp`, `database`. 503 until the database answers and yt-dlp is present. |
+| GET | `/healthz` | open | `{"ok":bool,"build":{commit,dirty,built_at,source}}`; signed-in callers also get `tracks`, `queue`, `yt_dlp`, `database`. 503 until the database answers and yt-dlp is present. |
 | GET | `/`, `/app.js`, `/style.css`, ... | signed in | The web player (embedded in the binary). |
 | GET | `/manifest.json`, `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`, `/favicon.ico` | open | Web app manifest and icons. |
 | GET | `/api/state` | signed in | All tracks, playlists, active job count, library size, current user. |

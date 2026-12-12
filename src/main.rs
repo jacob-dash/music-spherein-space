@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 // sphere-music: music.spherein.space. A private Spotify-style library.
 //
 //   browser ─► Cloudflare ─► cloudflared ─► sphere-auth (8700, enforce) ─► here (127.0.0.1:8860)
@@ -13,6 +14,7 @@ mod download;
 mod net;
 mod owners;
 mod sphere_auth;
+mod sphere_kit;
 mod spotify;
 mod ytm;
 
@@ -917,12 +919,17 @@ async fn healthz(State(app): State<Arc<App>>, who: Option<Extension<Who>>) -> Re
     let ok = counts.is_some() && app.paths.ytdlp.exists();
     let (tracks, queued) = counts.unwrap_or((-1, -1));
     // The path is open (health checks); the details are only for this PC and signed-in visitors.
-    let body = if who.is_some() {
-        json!({"ok": ok, "tracks": tracks, "queue": queued, "yt_dlp": v, "database": app.ready.load(Ordering::Relaxed)})
-    } else {
-        json!({"ok": ok})
-    };
+    let details = who.is_some().then(|| json!({"tracks": tracks, "queue": queued, "yt_dlp": v, "database": app.ready.load(Ordering::Relaxed)}));
+    let body = healthz_body(ok, details);
     (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// The /healthz body: `ok` and which build runs for everyone, plus the details when given.
+fn healthz_body(ok: bool, details: Option<Value>) -> Value {
+    let mut body = details.unwrap_or_else(|| json!({}));
+    body["ok"] = json!(ok);
+    body["build"] = sphere_kit::build_info();
+    body
 }
 
 async fn state(State(app): State<Arc<App>>, Extension(who): Extension<Who>) -> R {
@@ -1621,6 +1628,17 @@ mod tests {
         let mut t = json!({"id": 5, "liked": false, "liked_at": 0});
         guest_view(&mut t, &HashMap::from([(5, 77)]));
         assert_eq!((t["liked"].clone(), t["liked_at"].clone()), (json!(true), json!(77)));
+    }
+
+    #[test]
+    fn healthz_names_the_build_and_keeps_details_for_signed_in_callers() {
+        let open = healthz_body(true, None);
+        assert_eq!(open.as_object().map(|o| o.len()), Some(2), "{open}");
+        assert_eq!(open["ok"], true);
+        assert!(["env", "compiled", "none"].contains(&open["build"]["source"].as_str().unwrap_or("")), "{open}");
+        let full = healthz_body(false, Some(json!({"tracks": 3, "queue": 0})));
+        assert_eq!((full["ok"].clone(), full["tracks"].clone()), (json!(false), json!(3)));
+        assert!(full["build"].is_object());
     }
 
     #[test]
