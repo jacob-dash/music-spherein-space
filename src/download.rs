@@ -267,6 +267,19 @@ async fn library_match(app: &App, artist: &str, title: &str, duration: f64) -> O
     found
 }
 
+/// What identifies a song of an imported list, for Sync: names for Spotify and Deezer songs
+/// (case, spacing and punctuation ignored), the video or link for a YouTube playlist's.
+pub fn song_key(artist: &str, title: &str) -> String {
+    let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    format!("{}|{}", norm(artist.split(", ").next().unwrap_or(artist)), norm(title))
+}
+fn entry_key(m: &Value) -> String {
+    match s(m, "video_id") {
+        Some(v) => format!("yt:{v}"),
+        None => format!("url:{}", s(m, "url").unwrap_or_default()),
+    }
+}
+
 async fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i64>) -> Result<Outcome, String> {
     let entries = probe["entries"].as_array().cloned().unwrap_or_default();
     // Bounded by the page size cap and by the room left in the queue.
@@ -275,16 +288,19 @@ async fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i6
     if limit == 0 {
         return Err(format!("the download queue is full ({} at most); try again when it has emptied", db::MAX_QUEUED));
     }
+    let sync = meta["sync"].as_bool() == Some(true);
     let mut playlist = playlist;
+    let mut created = false;
     if playlist.is_none() && meta["new_playlist"].as_bool() == Some(true) {
         let name = s(probe, "title").unwrap_or_else(|| "Imported".into());
         let name = name.strip_prefix("Album - ").unwrap_or(&name).to_string();
         playlist = Some(app.db.create_playlist(&name).await.map_err(|e| e.to_string())?);
+        created = true;
     }
     let album = s(probe, "title").and_then(|t| t.strip_prefix("Album - ").map(String::from));
     let mut metas = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if metas.len() >= limit { break; }
+        if !sync && metas.len() >= limit { break; }
         let url = s(e, "url").or_else(|| s(e, "webpage_url"));
         let Some(url) = url.filter(|u| crate::net::check_url(u).is_ok() && crate::net::check_source(u).is_ok()) else { continue };
         let mut m = json!({"kind": "url", "url": url, "title": s(e, "title"), "playlist_id": playlist});
@@ -299,13 +315,40 @@ async fn expand(app: &Arc<App>, meta: &Value, probe: &Value, playlist: Option<i6
         }
         metas.push(m);
     }
+    // A sync queues only what the playlist has not taken from its link before.
+    let mut taken: Vec<String> = Vec::new();
+    if let (true, Some(p)) = (sync, playlist) {
+        let keys: Vec<String> = metas.iter().map(entry_key).collect();
+        taken = app.db.take_unseen(p, &keys).await.map_err(|e| e.to_string())?;
+        metas.retain(|m| taken.contains(&entry_key(m)));
+        if metas.len() > limit {
+            // past the room in the queue: left for the next sync
+            let later: Vec<String> = metas.split_off(limit).iter().map(entry_key).collect();
+            taken.retain(|k| !later.contains(k));
+            app.db.forget_seen(p, &later).await.map_err(|e| e.to_string())?;
+        }
+        if metas.is_empty() {
+            return Ok(Outcome::Expanded("no new songs in the playlist".into()));
+        }
+    }
     // all or none, through the same room check as the API (another request may have filled the queue meanwhile)
     let count = metas.len();
-    app.db.add_jobs(&metas).await.map_err(|e| e.to_string())?
-        .map_err(|room| format!("the download queue had room for only {room}; try again when it has emptied"))?;
+    let queued = app.db.add_jobs(&metas).await.map_err(|e| e.to_string())?;
+    if let Err(room) = queued {
+        if let (true, Some(p)) = (sync, playlist) {
+            let _ = app.db.forget_seen(p, &taken).await;
+        }
+        return Err(format!("the download queue had room for only {room}; try again when it has emptied"));
+    }
+    if let (true, Some(p), Some(u)) = (created, playlist, s(meta, "url")) {
+        let keys: Vec<String> = metas.iter().map(entry_key).collect();
+        app.db.set_playlist_source(p, &u, &keys).await.map_err(|e| e.to_string())?;
+    }
     let left = entries.len().saturating_sub(count);
-    Ok(Outcome::Expanded(if count == limit && left > 0 {
+    Ok(Outcome::Expanded(if !sync && count == limit && left > 0 {
         format!("{count} tracks queued; the rest were left out (at most {limit} at a time)")
+    } else if sync {
+        format!("{count} new tracks queued")
     } else {
         format!("{count} tracks queued")
     }))
@@ -603,6 +646,32 @@ pub async fn ffprobe(app: &App, f: &Path) -> Result<Probe, String> {
         tags: Value::Object(tags),
         has_picture,
     })
+}
+
+/// File extensions taken as audio (uploads, and files a rescan finds in the library).
+pub const AUDIO_EXT: &[&str] = &["flac", "mp3", "m4a", "opus", "ogg", "wav", "aac", "aiff", "aif", "wv", "ape", "webm", "mka"];
+
+/// A file's names from its tags; the file name (`stem`) when it has no title.
+pub struct Names {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub track_no: Option<i64>,
+    pub year: Option<i64>,
+}
+
+pub fn names_from_tags(p: &Probe, stem: &str) -> Names {
+    let tag = |k: &str| p.tags[k].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let artist = tag("artist").unwrap_or_default();
+    Names {
+        title: tag("title").unwrap_or_else(|| stem.to_string()),
+        album: tag("album").unwrap_or_default(),
+        album_artist: tag("album_artist").or_else(|| tag("albumartist")).unwrap_or_else(|| artist.clone()),
+        track_no: tag("track").and_then(|t| t.split('/').next()?.trim().parse().ok()),
+        year: tag("date").or_else(|| tag("year")).and_then(|d| d.get(..4)?.parse().ok()),
+        artist,
+    }
 }
 
 pub async fn loudness(app: &App, f: &Path) -> Option<f64> {

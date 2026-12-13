@@ -11,8 +11,11 @@ mod db;
 mod legacy;
 mod deezer;
 mod download;
+mod dupes;
+mod lyrics;
 mod net;
 mod owners;
+mod scan;
 mod sphere_auth;
 mod sphere_kit;
 mod spotify;
@@ -131,6 +134,8 @@ pub struct App {
     pub stop: tokio::sync::watch::Sender<bool>,
     /// the download workers, waited for on shutdown
     pub workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// the last (or running) library rescan
+    pub scan: Mutex<scan::Report>,
 }
 
 impl App {
@@ -472,44 +477,13 @@ async fn main() {
     let proxy_port = net::start_proxy().await.expect("starting the download proxy");
     let app = Arc::new(App { db: database, ready: AtomicBool::new(false), http, paths, notify: tokio::sync::Notify::new(),
         ytdlp_version: RwLock::new(String::new()), proxy_port, leader: AtomicBool::new(false),
-        stop: tokio::sync::watch::channel(false).0, workers: Mutex::new(Vec::new()) });
+        stop: tokio::sync::watch::channel(false).0, workers: Mutex::new(Vec::new()), scan: Mutex::new(scan::Report::default()) });
     log!("library {} | data {} | ffmpeg {} | ffprobe {} | js {:?}", app.paths.library.display(), app.paths.data.display(),
         app.paths.ffmpeg.display(), app.paths.ffprobe.display(), app.paths.js_runtime);
 
     tokio::spawn(keep_ytdlp_current(app.clone()));
     tokio::spawn(bring_up_database(app.clone()));
-
-    let api = Router::new()
-        .route("/api/state", get(state))
-        .route("/api/tracks/{id}", axum::routing::patch(track_patch).delete(track_delete))
-        .route("/api/tracks/{id}/play", post(track_played))
-        .route("/api/search", get(search))
-        .route("/api/album/{id}", get(album))
-        .route("/api/download", post(download_one))
-        .route("/api/download/album", post(download_album))
-        .route("/api/jobs", get(jobs))
-        .route("/api/jobs/clear", post(jobs_clear))
-        .route("/api/jobs/{id}/retry", post(job_retry))
-        .route("/api/jobs/{id}", delete(job_delete))
-        .route("/api/playlists", get(playlists).post(playlist_create))
-        .route("/api/playlists/{id}", get(playlist_get).patch(playlist_patch).delete(playlist_delete))
-        .route("/api/playlists/{id}/tracks", post(playlist_add))
-        .route("/api/playlists/{id}/entries/{entry}", delete(playlist_remove))
-        .route("/api/playlists/{id}/move", post(playlist_move))
-        .route("/api/upload", post(upload).layer(DefaultBodyLimit::max(4 << 30)));
-
-    let router = Router::new()
-        .merge(api)
-        .route("/stream/{id}", get(stream))
-        .route("/cover/{id}", get(cover))
-        .route("/healthz", get(healthz))
-        .route("/", get(|| async { asset("index.html") }))
-        .route("/{file}", get(|UrlPath(f): UrlPath<String>| async move { asset(&f) }))
-        .layer(middleware::from_fn(guard))
-        .layer(middleware::from_fn(deadline))
-        // outermost: every answer gets them, refusals and time-outs included
-        .layer(middleware::from_fn(security_headers))
-        .with_state(app.clone());
+    let router = app_router(app.clone());
 
     let port = std::env::var("SPHERE_MUSIC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT);
     // 127.0.0.1 on Windows; SPHERE_MUSIC_BIND=0.0.0.0 in a pod (the gateway reaches it by Service).
@@ -532,6 +506,50 @@ async fn main() {
         log!("the workers did not finish within 10 s; the next start puts their jobs back");
     }
     log!("stopped");
+}
+
+/// Every route, behind the guard and the time limits.
+fn app_router(app: Arc<App>) -> Router {
+    let api = Router::new()
+        .route("/api/state", get(state))
+        .route("/api/tracks/{id}", axum::routing::patch(track_patch).delete(track_delete))
+        .route("/api/tracks/{id}/play", post(track_played))
+        .route("/api/search", get(search))
+        .route("/api/album/{id}", get(album))
+        .route("/api/download", post(download_one))
+        .route("/api/download/album", post(download_album))
+        .route("/api/jobs", get(jobs))
+        .route("/api/jobs/clear", post(jobs_clear))
+        .route("/api/jobs/{id}/retry", post(job_retry))
+        .route("/api/jobs/{id}", delete(job_delete))
+        .route("/api/playlists", get(playlists).post(playlist_create))
+        .route("/api/playlists/{id}", get(playlist_get).patch(playlist_patch).delete(playlist_delete))
+        .route("/api/playlists/{id}/tracks", post(playlist_add))
+        .route("/api/playlists/{id}/entries/{entry}", delete(playlist_remove))
+        .route("/api/playlists/{id}/move", post(playlist_move))
+        .route("/api/playlists/{id}/sync", post(playlist_sync))
+        .route("/api/lyrics", get(lyrics_get))
+        .route("/api/radio", get(radio))
+        .route("/api/library/scan", get(scan_report).post(scan_start))
+        .route("/api/library/missing", post(scan_remove_missing))
+        .route("/api/duplicates", get(duplicates))
+        .route("/api/duplicates/merge", post(duplicates_merge))
+        .route("/api/upload", post(upload).layer(DefaultBodyLimit::max(4 << 30)))
+        .route("/", get(|| async { asset("index.html") }))
+        .route("/{file}", get(|UrlPath(f): UrlPath<String>| async move { asset(&f) }))
+        // JSON and the page's own files shrink about tenfold; never streams or covers (ranges, already compressed)
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true));
+
+    Router::new()
+        .merge(api)
+        .route("/stream/{id}", get(stream))
+        .route("/cover/{id}", get(cover))
+        .route("/healthz", get(healthz))
+        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn(deadline))
+        // outermost: every answer gets them, refusals and time-outs included
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app)
 }
 
 // ------------------------------------------------------------ timeouts ----
@@ -789,12 +807,12 @@ async fn guard(mut req: Request, next: Next) -> Response {
                 return forbidden("API keys can only read");
             }
         }
-    } else if who.as_ref().is_some_and(|w| w.guest) && (path == "/api/search" || path.starts_with("/api/album/")) && !guest_lookup_allowed() {
-        // Each of these is a request to YouTube Music from this PC's address: guests share a small budget.
+    } else if who.as_ref().is_some_and(|w| w.guest) && guest_lookup(&path) && !guest_lookup_allowed() {
+        // Each of these is a request to YouTube Music or LRCLIB from this PC's address: guests share a small budget.
         return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60"), (header::CACHE_CONTROL, "no-store")],
             Json(json!({"error": "too many searches from guest links; wait a minute"}))).into_response();
-    } else if who.as_ref().is_some_and(|w| w.guest) && (path == "/api/jobs" || path.starts_with("/api/jobs/")) {
-        // Download history names sources and links: the owner's alone.
+    } else if who.as_ref().is_some_and(|w| w.guest) && owner_reads(&path) {
+        // Download history names sources and links; scans and duplicates are library upkeep: the owner's alone.
         return forbidden("guest links can listen and like songs, nothing else");
     } else if cross && (path.starts_with("/stream/") || path.starts_with("/cover/")) {
         // Another site embedding a stream (or making the server transcode one) with your sign-in.
@@ -804,6 +822,17 @@ async fn guard(mut req: Request, next: Next) -> Response {
         req.extensions_mut().insert(w);
     }
     next.run(req).await
+}
+
+/// Reads that ask an outside service (YouTube Music, LRCLIB): guests share a budget for them.
+fn guest_lookup(path: &str) -> bool {
+    path == "/api/search" || path.starts_with("/api/album/") || path == "/api/radio" || path == "/api/lyrics"
+}
+
+/// Reads only the owner may make (guests get 403).
+fn owner_reads(path: &str) -> bool {
+    let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
+    under("/api/jobs") || under("/api/library") || under("/api/duplicates")
 }
 
 /// Searches and album pages guest links may open per minute, all guests together.
@@ -830,7 +859,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
     h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
     h.insert(
         "content-security-policy",
-        HeaderValue::from_static("default-src 'none'; script-src 'self'; frame-src https://www.youtube.com; style-src 'self'; connect-src 'self'; media-src 'self' blob:; \
+        HeaderValue::from_static("default-src 'none'; script-src 'self'; worker-src 'self'; frame-src https://www.youtube.com; style-src 'self'; connect-src 'self'; media-src 'self' blob:; \
             img-src 'self' data: blob: https://*.googleusercontent.com https://i.ytimg.com https://*.dzcdn.net; manifest-src 'self'; \
             base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     );
@@ -882,6 +911,8 @@ fn asset(name: &str) -> Response {
 web! {
     "index.html" => "text/html; charset=utf-8",
     "app.js" => "text/javascript; charset=utf-8",
+    // the service worker (offline lists): not versioned, so a new build reaches every browser
+    "sw.js" => "text/javascript; charset=utf-8",
     "style.css" => "text/css; charset=utf-8",
     "icon.svg" => "image/svg+xml",
     "manifest.json" => "application/manifest+json",
@@ -932,11 +963,36 @@ fn healthz_body(ok: bool, details: Option<Value>) -> Value {
     body
 }
 
-async fn state(State(app): State<Arc<App>>, Extension(who): Extension<Who>) -> R {
-    let tracks = app.db.all_tracks().await.map_err(ise)?;
-    let playlists = app.db.playlists().await.map_err(ise)?;
+/// Playlists as this visitor may see them: the link one was imported from is the owner's.
+async fn playlists_for(app: &App, who: &Who) -> Result<Vec<Value>, Response> {
+    let mut list = app.db.playlists().await.map_err(ise)?;
+    if who.guest {
+        for p in &mut list {
+            p["source_url"] = Value::Null;
+            p["synced_at"] = Value::Null;
+        }
+    }
+    Ok(list)
+}
+
+#[derive(Deserialize)]
+struct StateQ {
+    since: Option<i64>,
+}
+/// The library. With `since` (the `rev` of an earlier answer): only tracks added or changed after
+/// it, and the ids of tracks deleted after it (`partial`). Guests always get everything: their
+/// likes live apart and don't move a track's `rev`.
+async fn state(State(app): State<Arc<App>>, Extension(who): Extension<Who>, Query(q): Query<StateQ>) -> R {
+    // read first: a change made while this answer is built comes again next time
+    let rev = app.db.rev().await.map_err(ise)?;
+    let since = q.since.filter(|s| !who.guest && *s > 0);
+    let (tracks, deleted) = match since {
+        Some(s) => app.db.changes_since(s).await.map_err(ise)?,
+        None => (app.db.all_tracks().await.map_err(ise)?, Vec::new()),
+    };
+    let playlists = playlists_for(&app, &who).await?;
     let active = app.db.active_jobs().await.map_err(ise)?;
-    let size: i64 = tracks.iter().map(|t| t.size).sum();
+    let size = app.db.library_bytes().await.map_err(ise)?;
     // Where the files live on disk is only shown on this PC.
     let path = who.local.then(|| app.paths.library.display().to_string());
     let mut tracks = serde_json::to_value(&tracks).map_err(ise)?;
@@ -946,8 +1002,8 @@ async fn state(State(app): State<Arc<App>>, Extension(who): Extension<Who>) -> R
             guest_view(t, &likes);
         }
     }
-    ok(json!({"tracks": tracks, "playlists": playlists, "active_jobs": active, "library_bytes": size,
-        "library_path": path, "user": who.login.clone(), "guest": who.guest,
+    ok(json!({"tracks": tracks, "deleted": deleted, "partial": since.is_some(), "rev": rev, "playlists": playlists,
+        "active_jobs": active, "library_bytes": size, "library_path": path, "user": who.login.clone(), "guest": who.guest,
         "yt_dlp": *app.ytdlp_version.read().unwrap()}))
 }
 
@@ -1001,19 +1057,27 @@ async fn track_patch(State(app): State<Arc<App>>, Extension(who): Extension<Who>
 
 async fn track_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
     let t = app.db.delete_track(id).await.map_err(ise)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such track"))?;
+    remove_track_files(&app, &t).await;
+    ok(json!({"ok": true}))
+}
+
+/// The files of a track already gone from the index: its audio (unless another track still points
+/// at the same file), its AAC copy, its cover when nothing else uses it, and album / artist
+/// folders left empty (never the library root).
+pub async fn remove_track_files(app: &App, t: &Track) {
     let file = PathBuf::from(&t.path);
-    let _ = tokio::fs::remove_file(&file).await;
-    let _ = tokio::fs::remove_file(app.paths.cache.join(format!("{id}.m4a"))).await;
+    if !app.db.path_in_use(&t.path).await.unwrap_or(true) {
+        let _ = tokio::fs::remove_file(&file).await;
+    }
+    let _ = tokio::fs::remove_file(app.paths.cache.join(format!("{}.m4a", t.id))).await;
     if let Some(cv) = &t.cover_path {
         if !app.db.cover_in_use(cv).await.unwrap_or(true) { let _ = tokio::fs::remove_file(cv).await; }
     }
-    // Tidy empty album / artist folders, never the library root.
     let mut dir = file.parent().map(Path::to_path_buf);
     while let Some(d) = dir {
         if !d.starts_with(&app.paths.library) || d == app.paths.library || tokio::fs::remove_dir(&d).await.is_err() { break; }
         dir = d.parent().map(Path::to_path_buf);
     }
-    ok(json!({"ok": true}))
 }
 
 async fn track_played(State(app): State<Arc<App>>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<i64>) -> R {
@@ -1133,20 +1197,66 @@ async fn download_one(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     if let Some(list) = list {
         queue_room(&app, list.tracks.len()).await?;
         let mut playlist = b["playlist_id"].as_i64();
+        let mut created = false;
         if playlist.is_none() && b["new_playlist"].as_bool() == Some(true) && list.kind != "track" {
             playlist = Some(app.db.create_playlist(&list.name).await.map_err(ise)?);
+            created = true;
         }
-        let album = (list.kind == "album").then(|| list.name.clone());
-        let metas: Vec<Value> = list.tracks.iter().enumerate().map(|(i, (artist, title, dur))| {
-            let mut m = json!({"kind": "match", "artist": artist, "title": title, "duration": dur, "playlist_id": playlist});
-            if let Some(a) = &album { m["album"] = json!(a); m["track_no"] = json!(i + 1); }
-            m
-        }).collect();
-        let ids = enqueue(&app, &metas).await?;
+        let ids = enqueue(&app, &list_metas(&list, playlist, None)).await?;
+        if let (true, Some(p)) = (created, playlist) {
+            // a playlist made from the link remembers it, and which songs it took, for Sync
+            let keys: Vec<String> = list.tracks.iter().map(|(a, t, _)| download::song_key(a, t)).collect();
+            app.db.set_playlist_source(p, &url, &keys).await.map_err(ise)?;
+        }
         return ok(json!({"jobs": ids, "playlist_id": playlist, "name": list.name}));
     }
     let ids = enqueue(&app, &[json!({"kind": "url", "url": url, "playlist_id": b["playlist_id"].as_i64(), "new_playlist": b["new_playlist"].as_bool()})]).await?;
     ok(json!({"jobs": ids}))
+}
+
+/// Match jobs for a Spotify or Deezer list (each song found on YouTube Music by the worker); with
+/// `only`, just the songs whose keys are in it.
+fn list_metas(list: &spotify::List, playlist: Option<i64>, only: Option<&[String]>) -> Vec<Value> {
+    let album = (list.kind == "album").then(|| list.name.clone());
+    list.tracks.iter().enumerate().filter(|(_, (a, t, _))| only.is_none_or(|o| o.contains(&download::song_key(a, t)))).map(|(i, (artist, title, dur))| {
+        let mut m = json!({"kind": "match", "artist": artist, "title": title, "duration": dur, "playlist_id": playlist});
+        if let Some(a) = &album { m["album"] = json!(a); m["track_no"] = json!(i + 1); }
+        m
+    }).collect()
+}
+
+/// Sync a playlist with the link it was imported from: songs added there since are queued into it
+/// (songs removed there stay here). Spotify and Deezer lists are compared here; a YouTube playlist
+/// is read by a download job, which queues what is new.
+async fn playlist_sync(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R {
+    let url = app.db.playlist_source(id).await.map_err(ise)?.ok_or_else(|| bad("this playlist wasn't imported from a link"))?;
+    net::check_source(&url).map_err(bad)?;
+    net::check_public(&url).await.map_err(bad)?;
+    queue_room(&app, 1).await?;
+    let list = if let Some((kind, lid)) = spotify::parse(&url) {
+        Some(spotify::fetch(&app.http, &kind, &lid).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?)
+    } else if let Some((kind, lid)) = deezer::parse(&url) {
+        Some(deezer::fetch_list(&app.http, &kind, &lid).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?)
+    } else {
+        None
+    };
+    let Some(list) = list else {
+        let ids = enqueue(&app, &[json!({"kind": "url", "url": url, "playlist_id": id, "sync": true})]).await?;
+        return ok(json!({"jobs": ids, "checking": true}));
+    };
+    let keys: Vec<String> = list.tracks.iter().map(|(a, t, _)| download::song_key(a, t)).collect();
+    let fresh = app.db.take_unseen(id, &keys).await.map_err(ise)?;
+    if fresh.is_empty() {
+        return ok(json!({"jobs": [], "name": list.name}));
+    }
+    match enqueue(&app, &list_metas(&list, Some(id), Some(&fresh))).await {
+        Ok(ids) => ok(json!({"jobs": ids, "name": list.name})),
+        Err(e) => {
+            // not queued: the next sync tries them again
+            app.db.forget_seen(id, &fresh).await.map_err(ise)?;
+            Err(e)
+        }
+    }
 }
 
 async fn download_album(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
@@ -1187,8 +1297,8 @@ async fn job_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) -> R
     ok(json!({"ok": true}))
 }
 
-async fn playlists(State(app): State<Arc<App>>) -> R {
-    ok(json!({"playlists": app.db.playlists().await.map_err(ise)?}))
+async fn playlists(State(app): State<Arc<App>>, Extension(who): Extension<Who>) -> R {
+    ok(json!({"playlists": playlists_for(&app, &who).await?}))
 }
 async fn playlist_create(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
     let name = b["name"].as_str().unwrap_or("").trim();
@@ -1201,7 +1311,7 @@ async fn playlist_create(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R
     ok(json!({"id": id}))
 }
 async fn playlist_get(State(app): State<Arc<App>>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<i64>) -> R {
-    let p = app.db.playlists().await.map_err(ise)?.into_iter().find(|p| p["id"] == id).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such playlist"))?;
+    let p = playlists_for(&app, &who).await?.into_iter().find(|p| p["id"] == id).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such playlist"))?;
     let mut tracks = app.db.playlist_tracks(id).await.map_err(ise)?;
     if who.guest {
         let likes = app.db.guest_likes().await.map_err(ise)?;
@@ -1241,6 +1351,124 @@ async fn playlist_move(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, J
     ok(json!({"ok": true}))
 }
 
+// ---------------------------------------------------------------- lyrics ----
+#[derive(Deserialize)]
+struct LyricsQ {
+    #[serde(default)]
+    artist: String,
+    title: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    duration: f64,
+}
+/// Lyrics for a song by its names (so songs still playing from YouTube have them too): time-synced
+/// LRC text when LRCLIB has it, plain text otherwise. Cached, misses included.
+async fn lyrics_get(State(app): State<Arc<App>>, Query(q): Query<LyricsQ>) -> R {
+    let clip = |s: &str| s.trim().chars().take(300).collect::<String>();
+    let (artist, title, album) = (clip(&q.artist), clip(&q.title), clip(&q.album));
+    if title.is_empty() {
+        return Err(bad("title missing"));
+    }
+    let duration = if q.duration.is_finite() && q.duration > 0.0 { q.duration.min(86400.0) } else { 0.0 };
+    let key = lyrics::key(&artist, &title, duration);
+    let cached = app.db.lyrics(&key).await.map_err(ise)?.filter(|l| lyrics::fresh(l, db::now()));
+    let l = match cached {
+        Some(l) => l,
+        None => {
+            let l = lyrics::fetch(&app.http, &artist, &title, &album, duration).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            app.db.put_lyrics(&key, &l).await.map_err(ise)?;
+            l
+        }
+    };
+    let mut res = Json(json!({"found": l.found, "synced": l.synced, "plain": l.plain, "instrumental": l.instrumental})).into_response();
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    Ok(res)
+}
+
+// ----------------------------------------------------------------- radio ----
+#[derive(Deserialize)]
+struct RadioQ {
+    video_id: Option<String>,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    duration: f64,
+}
+/// Songs like this one (YouTube Music's radio for it). A song from YouTube gives its video id; any
+/// other (an upload, a file) is first found on YouTube Music by its names.
+async fn radio(State(app): State<Arc<App>>, Query(q): Query<RadioQ>) -> R {
+    let valid = |v: &str| v.len() == 11 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let vid = match q.video_id.filter(|v| valid(v)) {
+        Some(v) => v,
+        None => {
+            let title: String = q.title.trim().chars().take(300).collect();
+            if title.is_empty() {
+                return Err(bad("video_id or title missing"));
+            }
+            let artist: String = q.artist.trim().chars().take(300).collect();
+            ytm::best_match(&app.http, &artist, &title, q.duration).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?
+                .ok_or_else(|| err(StatusCode::NOT_FOUND, "couldn't find this song on YouTube Music"))?
+                .video_id
+        }
+    };
+    let songs = ytm::radio(&app.http, &vid).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let (lib, queued) = (app.db.library_index().await.map_err(ise)?, app.db.queued_index().await.map_err(ise)?);
+    let songs: Vec<Value> = songs.into_iter().map(|s| {
+        let mut v = json!(s);
+        v["track_id"] = json!(lib.get(&format!("yt:{}", s.video_id)));
+        v["queued"] = json!(queued.contains_key(&s.video_id));
+        v
+    }).collect();
+    ok(json!({"video_id": vid, "songs": songs}))
+}
+
+// ---------------------------------------------------------------- rescan ----
+async fn scan_report(State(app): State<Arc<App>>) -> R {
+    let r = app.scan.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    ok(json!(r))
+}
+async fn scan_start(State(app): State<Arc<App>>) -> R {
+    if !scan::start(&app) {
+        return Err(err(StatusCode::CONFLICT, "a scan is already running"));
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({"ok": true}))).into_response())
+}
+/// Removes tracks a scan found without a file (the owner confirmed them); a file that is back is kept.
+async fn scan_remove_missing(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
+    let ids: Vec<i64> = b["ids"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+    if ids.is_empty() || ids.len() > 10_000 {
+        return Err(bad("ids: between 1 and 10000 track ids"));
+    }
+    let (removed, kept) = scan::remove_missing(&app, &ids).await.map_err(ise)?;
+    ok(json!({"removed": removed, "kept": kept}))
+}
+
+// ------------------------------------------------------------ duplicates ----
+async fn duplicates(State(app): State<Arc<App>>) -> R {
+    let tracks = app.db.all_tracks().await.map_err(ise)?;
+    let groups: Vec<Value> = dupes::groups(&tracks).into_iter().map(|g| json!(g)).collect();
+    ok(json!({"groups": groups}))
+}
+/// Keeps one copy of a song and folds the others into it (playlists, plays, likes), then deletes them.
+async fn duplicates_merge(State(app): State<Arc<App>>, Json(b): Json<Value>) -> R {
+    let keep = b["keep"].as_i64().ok_or_else(|| bad("keep missing"))?;
+    let remove: Vec<i64> = b["remove"].as_array().map(|a| a.iter().filter_map(Value::as_i64).filter(|r| *r != keep).collect()).unwrap_or_default();
+    if remove.is_empty() || remove.len() > 50 {
+        return Err(bad("remove: between 1 and 50 other track ids"));
+    }
+    let gone = app.db.merge_tracks(keep, &remove).await.map_err(ise)?;
+    if gone.is_empty() && app.db.track(keep).await.map_err(ise)?.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "no such track"));
+    }
+    for t in &gone {
+        remove_track_files(&app, t).await;
+    }
+    ok(json!({"removed": gone.iter().map(|t| t.id).collect::<Vec<_>>()}))
+}
+
 // --------------------------------------------------------------- uploads ----
 // Local files (FLAC, ALAC, WAV, MP3...) are kept byte-for-byte; only indexed.
 const MAX_FILE: u64 = 2 << 30;
@@ -1255,7 +1483,7 @@ async fn upload(State(app): State<Arc<App>>, mut mp: Multipart) -> R {
     while let Some(mut field) = tokio::time::timeout(BODY_IDLE, mp.next_field()).await.map_err(|_| idle())?.map_err(|e| bad(e.to_string()))? {
         let name = field.file_name().unwrap_or("upload").to_string();
         let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if !["flac", "mp3", "m4a", "opus", "ogg", "wav", "aac", "aiff", "aif", "wv", "ape", "webm", "mka"].contains(&ext.as_str()) {
+        if !download::AUDIO_EXT.contains(&ext.as_str()) {
             errors.push(format!("{name}: not an audio file"));
             continue;
         }
@@ -1305,14 +1533,8 @@ async fn store_upload(app: &App, tmp: &Path, name: &str, ext: &str, sid: &str) -
         return Ok(t.id);
     }
     let p = download::ffprobe(app, tmp).await?;
-    let tag = |k: &str| p.tags[k].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("Track").to_string();
-    let title = tag("title").unwrap_or_else(|| stem.clone());
-    let artist = tag("artist").unwrap_or_default();
-    let album = tag("album").unwrap_or_default();
-    let album_artist = tag("album_artist").or_else(|| tag("albumartist")).unwrap_or_else(|| artist.clone());
-    let track_no = tag("track").and_then(|t| t.split('/').next()?.trim().parse().ok());
-    let year = tag("date").or_else(|| tag("year")).and_then(|d| d.get(..4)?.parse().ok());
+    let download::Names { title, artist, album, album_artist, track_no, year } = download::names_from_tags(&p, &stem);
     let folder = download::album_dir(&app.paths.library, &album_artist, &album);
     tokio::fs::create_dir_all(&folder).await.map_err(|e| e.to_string())?;
     let file_stem = match track_no.filter(|_| !album.is_empty()) {
@@ -1468,7 +1690,9 @@ async fn cover(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, req: Requ
 use db::Track;
 
 // ---------------------------------------------------------------- yt-dlp ----
-// YouTube changes often; yt-dlp (installed by scripts/install.ps1) self-updates once a day.
+// YouTube changes often; yt-dlp (installed by scripts/install.ps1) self-updates once a day. Most
+// failed downloads are YouTube changes the next yt-dlp handles, so after an update the copy that
+// runs downloads queues the last week's failures again (each once per yt-dlp version).
 async fn keep_ytdlp_current(app: Arc<App>) {
     loop {
         if !app.paths.ytdlp.exists() {
@@ -1477,19 +1701,56 @@ async fn keep_ytdlp_current(app: Arc<App>) {
             log!("yt-dlp is missing from {}; downloads will fail until scripts/install.ps1 is run again (it fetches yt-dlp with its SHA-256 checked)",
                 app.paths.ytdlp.display());
         } else {
+            let before = ytdlp_version(&app).await;
             let mut c = tool(&app.paths.ytdlp);
             c.args(["--ignore-config", "-U"]);
             if let Ok(o) = download::run_capped(c, 180, 1 << 20).await {
                 let out = String::from_utf8_lossy(&o.stdout);
                 if let Some(l) = out.lines().rev().find(|l| !l.trim().is_empty()) { log!("yt-dlp -U: {}", l.trim()); }
             }
-            let mut c = tool(&app.paths.ytdlp);
-            c.args(["--ignore-config", "--version"]);
-            if let Ok(o) = download::run_capped(c, 60, 4096).await {
-                *app.ytdlp_version.write().unwrap() = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let after = ytdlp_version(&app).await;
+            *app.ytdlp_version.write().unwrap() = after.clone();
+            if ytdlp_updated(&before, &after) {
+                retry_failed(&app, &after).await;
             }
         }
         tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    }
+}
+
+async fn ytdlp_version(app: &App) -> String {
+    let mut c = tool(&app.paths.ytdlp);
+    c.args(["--ignore-config", "--version"]);
+    match download::run_capped(c, 60, 4096).await {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether yt-dlp really changed (both versions known and different).
+fn ytdlp_updated(before: &str, after: &str) -> bool {
+    !before.is_empty() && !after.is_empty() && before != after
+}
+
+/// Queues recent failed downloads again after a yt-dlp update, on the copy that runs downloads
+/// (at start the leader lock may take a moment, so it waits for it up to two minutes).
+async fn retry_failed(app: &Arc<App>, version: &str) {
+    for _ in 0..24 {
+        if app.leader.load(Ordering::Relaxed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    if !app.leader.load(Ordering::Relaxed) {
+        return;
+    }
+    match app.db.retry_after_update(version).await {
+        Ok(0) => {}
+        Ok(n) => {
+            log!("yt-dlp updated to {version}: {n} failed downloads queued again");
+            app.notify.notify_waiters();
+        }
+        Err(e) => log!("yt-dlp updated, but failed downloads could not be queued again: {e}"),
     }
 }
 
@@ -1663,6 +1924,28 @@ mod tests {
     }
 
     #[test]
+    fn failed_downloads_are_retried_only_after_a_real_update() {
+        assert!(ytdlp_updated("2026.11.01", "2026.12.10"));
+        assert!(!ytdlp_updated("2026.12.10", "2026.12.10"), "no change");
+        assert!(!ytdlp_updated("", "2026.12.10"), "the first run knows no earlier version");
+        assert!(!ytdlp_updated("2026.12.10", ""), "a failed --version is not an update");
+    }
+
+    #[test]
+    fn upkeep_reads_are_the_owners_and_outside_lookups_share_the_guest_budget() {
+        for p in ["/api/jobs", "/api/jobs/3", "/api/library/scan", "/api/duplicates"] {
+            assert!(owner_reads(p), "{p}");
+        }
+        for p in ["/api/jobsx", "/api/state", "/api/lyrics", "/api/libraryx"] {
+            assert!(!owner_reads(p), "{p}");
+        }
+        for p in ["/api/search", "/api/album/MPRE", "/api/radio", "/api/lyrics"] {
+            assert!(guest_lookup(p), "{p}");
+        }
+        assert!(!guest_lookup("/api/state"));
+    }
+
+    #[test]
     fn guest_lookups_share_a_budget() {
         let allowed = (0..GUEST_LOOKUPS_PER_MIN * 3).filter(|_| guest_lookup_allowed()).count() as u32;
         // a minute boundary can fall inside the loop, so up to twice the budget, never all of them
@@ -1688,5 +1971,115 @@ mod tests {
         trim_cache(&dir, 2000);
         assert!(!dir.join("1.m4a").exists() && dir.join("2.m4a").exists() && dir.join("3.m4a").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The library upkeep routes against the test database and a throwaway library folder, through
+    /// the real router as this PC (no port, no leader lock, no downloads): a rescan indexes new
+    /// files, /api/state?since sends only the changes, duplicates merge, a vanished file is removed
+    /// once confirmed. Needs MUSIC_TEST_DATABASE_URL and ffmpeg/ffprobe on PATH.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // ENV_LOCK is held on purpose while the tools run
+    async fn rescan_incremental_state_and_duplicates_end_to_end() {
+        let Some((database, _held)) = db::tests::test_db().await else { return };
+        // the tools start with this process's environment: not while another test changes it
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lib = database.lib().to_path_buf();
+        let data = std::env::temp_dir().join(format!("sphere-music-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&data);
+        for d in [lib.join("Band").join("Album"), lib.join("Other"), data.join("cache"), data.join("tmp")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let paths = Paths { data: data.clone(), library: lib.clone(), tmp: data.join("tmp"), cache: data.join("cache"),
+            ytdlp: data.join("yt-dlp"), ffmpeg: real_tool("ffmpeg"), ffprobe: real_tool("ffprobe"), js_runtime: None };
+        // three short FLAC files, two of them the same song
+        for (file, title, freq) in [("Band/Album/01 Song.flac", "Song", 440), ("Band/Album/Song (2).flac", "Song", 450), ("Other/Tune.flac", "Tune", 500)] {
+            let mut c = tool(&paths.ffmpeg);
+            c.args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", &format!("sine=frequency={freq}:duration=3"), "-c:a", "flac",
+                "-metadata", &format!("title={title}"), "-metadata", "artist=Band", "-metadata", "album=Album"]).arg(lib.join(file));
+            assert!(download::run_capped(c, 60, 1 << 20).await.unwrap().status.success(), "ffmpeg made {file}");
+            // older than the scan's "recently changed" window
+            let f = std::fs::File::options().write(true).open(lib.join(file)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        }
+        let app = Arc::new(App { db: database, ready: AtomicBool::new(true), http: reqwest::Client::new(), paths, notify: tokio::sync::Notify::new(),
+            ytdlp_version: RwLock::new(String::new()), proxy_port: 0, leader: AtomicBool::new(false),
+            stop: tokio::sync::watch::channel(false).0, workers: Mutex::new(Vec::new()), scan: Mutex::new(scan::Report::default()) });
+        let _ = LOCAL_TOKEN.set("ab".repeat(32));
+        let token = LOCAL_TOKEN.get().unwrap().clone();
+        let router = app_router(app.clone());
+        let call = |method: Method, uri: String, body: Option<Value>| {
+            let router = router.clone();
+            let token = token.clone();
+            async move {
+                let mut b = axum::http::Request::builder().method(method).uri(uri).header(header::HOST, "127.0.0.1:8860")
+                    .header(header::ACCEPT_ENCODING, "gzip").header("x-music-token", token);
+                if body.is_some() { b = b.header(header::CONTENT_TYPE, "application/json"); }
+                let mut req = b.body(axum::body::Body::from(body.map(|v| v.to_string()).unwrap_or_default())).unwrap();
+                req.extensions_mut().insert(Peer(true));
+                let res = router.oneshot(req).await.unwrap();
+                let (status, enc) = (res.status(), res.headers().get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap().to_string()));
+                let bytes = axum::body::to_bytes(res.into_body(), 64 << 20).await.unwrap();
+                let text = if enc.as_deref() == Some("gzip") {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut s).unwrap();
+                    s
+                } else { String::from_utf8_lossy(&bytes).into_owned() };
+                (status, enc, serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+            }
+        };
+        let scan_to_end = || async {
+            let (s, _, _) = call(Method::POST, "/api/library/scan".into(), Some(json!({}))).await;
+            assert_eq!(s, StatusCode::ACCEPTED);
+            for _ in 0..600 {
+                if !app.scan.lock().unwrap().running { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            app.scan.lock().unwrap().clone()
+        };
+
+        let (s, enc, st) = call(Method::GET, "/api/state".into(), None).await;
+        assert_eq!((s, enc.as_deref()), (StatusCode::OK, Some("gzip")), "JSON is compressed");
+        assert_eq!(st["tracks"].as_array().unwrap().len(), 0);
+        let rev0 = st["rev"].as_i64().unwrap();
+
+        let r = scan_to_end().await;
+        assert_eq!((r.files, r.added, r.errors.len()), (3, 3, 0), "{:?}", r.errors);
+        let (_, _, st) = call(Method::GET, format!("/api/state?since={rev0}"), None).await;
+        // a database that never had a track answers rev 0, and since=0 is a full load
+        assert_eq!(st["partial"], json!(rev0 > 0));
+        assert_eq!(st["tracks"].as_array().unwrap().len(), 3);
+        let rev1 = st["rev"].as_i64().unwrap();
+        assert_eq!(scan_to_end().await.added, 0, "a second scan finds nothing new");
+
+        let (_, _, d) = call(Method::GET, "/api/duplicates".into(), None).await;
+        let group = d["groups"].as_array().unwrap();
+        assert_eq!(group.len(), 1, "{d}");
+        let ids: Vec<i64> = group[0].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        let lose = app.db.track(ids[1]).await.unwrap().unwrap();
+        let (s, _, m) = call(Method::POST, "/api/duplicates/merge".into(), Some(json!({"keep": ids[0], "remove": [ids[1]]}))).await;
+        assert_eq!((s, m["removed"].clone()), (StatusCode::OK, json!([ids[1]])));
+        assert!(!Path::new(&lose.path).exists(), "the removed copy's file is deleted");
+        assert!(Path::new(&app.db.track(ids[0]).await.unwrap().unwrap().path).exists(), "the kept one's stays");
+        let (_, _, st) = call(Method::GET, format!("/api/state?since={rev1}"), None).await;
+        assert!(st["deleted"].as_array().unwrap().contains(&json!(ids[1])), "{st}");
+
+        // a file deleted outside the page: listed, removed only when confirmed
+        let tune = app.db.all_tracks().await.unwrap().into_iter().find(|t| t.title == "Tune").unwrap();
+        std::fs::remove_file(&tune.path).unwrap();
+        let r = scan_to_end().await;
+        assert_eq!(r.missing.iter().map(|m| m.id).collect::<Vec<_>>(), vec![tune.id]);
+        assert!(app.db.track(tune.id).await.unwrap().is_some(), "nothing is removed by the scan itself");
+        let (_, _, x) = call(Method::POST, "/api/library/missing".into(), Some(json!({"ids": [tune.id, ids[0]]}))).await;
+        assert_eq!((x["removed"].clone(), x["kept"].clone()), (json!([tune.id]), json!([ids[0]])), "a track whose file is there is kept");
+
+        // streams are never compressed (ranges); the service worker is served as a script
+        let (s, enc, _) = call(Method::GET, format!("/stream/{}", ids[0]), None).await;
+        assert_eq!((s, enc), (StatusCode::OK, None));
+        let (s, _, sw) = call(Method::GET, "/sw.js".into(), None).await;
+        assert!(s == StatusCode::OK && sw.as_str().unwrap().contains("music-offline"));
+
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

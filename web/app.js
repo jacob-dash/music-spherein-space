@@ -3,7 +3,10 @@
 // library yet plays). Library audio comes from /stream/<id> exactly as stored.
 'use strict';
 const $ = (id) => document.getElementById(id);
-const audio = $('audio');
+// Two <audio> elements: `audio` plays, the other loads the next song ahead of time (see NEXT), and
+// they swap when that song starts, so there is next to no gap between songs.
+let audio = $('audio');
+const AUDIOS = [$('audio'), $('audio2')];
 
 // ------------------------------------------------------------------ icons ----
 const ICONS = {
@@ -44,6 +47,10 @@ const ICONS = {
   retry: '<path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4"/>',
   grip: '<circle cx="9" cy="6" r="1.3" fill="currentColor"/><circle cx="15" cy="6" r="1.3" fill="currentColor"/><circle cx="9" cy="12" r="1.3" fill="currentColor"/><circle cx="15" cy="12" r="1.3" fill="currentColor"/><circle cx="9" cy="18" r="1.3" fill="currentColor"/><circle cx="15" cy="18" r="1.3" fill="currentColor"/>',
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  radio: '<circle cx="12" cy="12" r="2"/><path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
 };
 function icon(name, cls) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -135,10 +142,16 @@ const S = {
   jobs: [], search: { q: '', type: 'songs', songs: null, albums: null, loading: false, error: null },
   target: store.get('target', ''), normalize: store.get('normalize', true),
 };
-async function loadState() {
-  const j = await api('/api/state');
-  S.tracks = new Map(j.tracks.map((t) => [t.id, t]));
-  S.order = j.tracks.map((t) => t.id);
+// The library. After the first load only what changed is fetched (?since=<rev>): the server sends
+// tracks added or changed since, and the ids of tracks deleted since. Guests always get it all.
+async function loadState(full = false) {
+  const j = await api(!full && S.rev && !S.guest ? `/api/state?since=${S.rev}` : '/api/state');
+  if (j.partial) {
+    for (const id of j.deleted || []) S.tracks.delete(id);
+    for (const t of j.tracks) S.tracks.set(t.id, t);
+  } else S.tracks = new Map(j.tracks.map((t) => [t.id, t]));
+  S.rev = j.rev;
+  S.order = [...S.tracks.values()].sort((a, b) => b.added_at - a.added_at || b.id - a.id).map((t) => t.id);
   S.playlists = j.playlists;
   S.activeJobs = j.active_jobs;
   S.libBytes = j.library_bytes;
@@ -147,7 +160,7 @@ async function loadState() {
   // (the server refuses it anyway).
   S.guest = !!j.guest;
   document.body.classList.toggle('guest', S.guest);
-  S.bySource = new Map(j.tracks.filter((t) => t.source_id).map((t) => [t.source_id, t.id]));
+  S.bySource = new Map([...S.tracks.values()].filter((t) => t.source_id).map((t) => [t.source_id, t.id]));
   S.loaded = true;
   if (S.target && !S.playlists.some((p) => String(p.id) === String(S.target))) S.target = '';
   drawSidebar();
@@ -164,8 +177,9 @@ function previewOf(s, opts = {}) {
   const id = `yt:${s.video_id}`;
   if (S.bySource?.has(id)) return S.bySource.get(id);
   if (!previews.has(id)) {
+    // radio songs only stream: they download when asked to (the button in the player bar)
     previews.set(id, { id, preview: true, video_id: s.video_id, title: s.title, artist: s.artist || '', album: s.album || opts.album || '',
-      art: s.cover || opts.cover || null, duration: s.duration || 0, liked: false });
+      art: s.cover || opts.cover || null, duration: s.duration || 0, liked: false, radio: !!opts.radio });
   }
   return id;
 }
@@ -338,6 +352,7 @@ function trackMenu(e, t, opts = {}) {
     return menu(e, [
       { label: 'Play next', icon: 'playNext', action: () => { Q.playNext([t.id]); toast('Playing next'); } },
       { label: 'Add to queue', icon: 'queue', action: () => { Q.enqueue([t.id]); toast('Added to queue'); } },
+      { label: 'Start radio', icon: 'radio', action: () => startRadio(t) },
       '-',
       { label: t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', icon: t.liked ? 'heartFill' : 'heart', action: () => like(t) },
       t.album && { label: 'Go to album', icon: 'album', action: () => { location.hash = `#/album/${encodeURIComponent(albumKey(t))}`; } },
@@ -347,6 +362,7 @@ function trackMenu(e, t, opts = {}) {
   menu(e, [
     { label: 'Play next', icon: 'playNext', action: () => { Q.playNext([t.id]); toast('Playing next'); } },
     { label: 'Add to queue', icon: 'queue', action: () => { Q.enqueue([t.id]); toast('Added to queue'); } },
+    { label: 'Start radio', icon: 'radio', action: () => startRadio(t) },
     { label: 'Add to playlist…', icon: 'plus', action: () => setTimeout(() => playlistPicker(e, [t.id])) },
     opts.playlistId && { label: 'Remove from this playlist', icon: 'close', action: () => removeEntry(opts.playlistId, opts.entry) },
     '-',
@@ -357,6 +373,24 @@ function trackMenu(e, t, opts = {}) {
     '-',
     { label: 'Delete from library', icon: 'trash', danger: true, action: () => deleteTrack(t) },
   ]);
+}
+// Songs like this one (YouTube Music's radio), queued after it. They stream from YouTube and are
+// downloaded only when asked; songs already in the library play from it.
+async function startRadio(t) {
+  toast('Starting radio…');
+  try {
+    const q = new URLSearchParams();
+    const vid = t.preview ? t.video_id : (t.source_id || '').startsWith('yt:') ? t.source_id.slice(3) : '';
+    if (vid) q.set('video_id', vid);
+    else { q.set('artist', t.artist || ''); q.set('title', t.title); q.set('duration', String(Math.round(t.duration || 0))); }
+    const r = await api(`/api/radio?${q}`);
+    const ids = [...new Set(r.songs.map((s) => previewOf(s, { radio: true })))].filter((id) => id !== t.id);
+    if (!ids.length) return toast('No radio for this song');
+    const label = `${t.title} radio`, href = `#/radio/${encodeURIComponent(t.id)}`;
+    if (Q.current === t.id) Q.adopt([t.id, ...ids], label, href);
+    else Q.playList([t.id, ...ids], 0, label, href);
+    toast(`Radio: ${plural(ids.length, 'song')} like “${t.title}”`);
+  } catch (e) { toast(e.message); }
 }
 async function like(t) {
   try {
@@ -432,12 +466,32 @@ function artistLinks(names) {
   if (!parts.length) return el('span', { text: 'Unknown artist' });
   return el('span', {}, parts.flatMap((a, i) => [i ? ', ' : null, el('a', { href: `#/artist/${encodeURIComponent(a)}`, text: a, onclick: (e) => e.stopPropagation() })]));
 }
+// Long lists are drawn ROWS at a time, the next rows when the end comes near, so a big library
+// opens fast on a phone. How far a list was drawn is kept, so a redraw (a song starting) keeps it.
+const ROWS = 200;
+const rowsShown = new Map();
 function trackList(tracks, opts) {
   const list = tracks.map((t) => t.id);
   opts = { ...opts, list };
   const head = el('div', { class: 'tr head', role: 'row' }, el('div', { class: 'n', text: '#' }), el('div', { text: 'Title' }),
     el('div', { text: opts.showAlbum === false ? '' : 'Album' }), el('div', { text: opts.showAdded ? 'Added' : '' }), el('div', { class: 'd', text: 'Time' }), el('div'));
-  return el('div', { class: 'tracks', role: 'table' }, head, tracks.map((t, i) => trackRow(t, i, opts.entries ? { ...opts, entry: opts.entries[i] } : opts)));
+  const row = (t, i) => trackRow(t, i, opts.entries ? { ...opts, entry: opts.entries[i] } : opts);
+  let n = Math.min(tracks.length, Math.max(ROWS, rowsShown.get(opts.href) || 0));
+  const box = el('div', { class: 'tracks', role: 'table' }, head, tracks.slice(0, n).map(row));
+  if (n < tracks.length && 'IntersectionObserver' in window) {
+    const more = el('div', { class: 'more-rows', 'aria-hidden': 'true' });
+    box.append(more);
+    const io = new IntersectionObserver((seen) => {
+      if (!seen.some((e) => e.isIntersecting)) return;
+      const to = Math.min(tracks.length, n + ROWS);
+      more.before(...tracks.slice(n, to).map((t, k) => row(t, n + k)));
+      n = to; rowsShown.set(opts.href, n);
+      io.unobserve(more);
+      if (n < tracks.length) io.observe(more); else more.remove();   // observed again: fires at once if still near
+    }, { root: $('main'), rootMargin: '1500px 0px' });
+    io.observe(more);
+  } else if (n < tracks.length) box.append(...tracks.slice(n).map((t, k) => row(t, n + k)));
+  return box;
 }
 
 // -------------------------------------------------------------- downloads ----
@@ -455,7 +509,7 @@ async function downloadSong(s, btn) {
 }
 // A song played before it's in the library: download it now, ahead of anything else queued.
 function fetchNow(t) {
-  if (t.requested || S.guest) return;   // a guest just listens through YouTube's player
+  if (t.requested || S.guest || t.radio) return;   // a guest just listens through YouTube's player
   t.requested = true;
   const body = { video_id: t.video_id, title: t.title, artist: t.artist, album: t.album || null, cover: t.art, duration: t.duration, now: true };
   if (S.target) body.playlist_id = +S.target;
@@ -523,6 +577,72 @@ async function refreshSearchState() {
   S.search.songs?.forEach(mark);
   remoteAlbum.data?.tracks?.forEach((t) => t.video_id && mark(t));
   if (['search', 'remote-album'].includes(route().name)) rerender();
+}
+
+// ---------------------------------------------------------------- offline ----
+// Liked Songs and playlists marked "Available offline" are kept in this browser: their songs (as
+// this browser plays them) and covers go into the 'music-offline' cache, which sw.js answers
+// /stream and /cover from. Each sync adds what the lists gained and drops what no list needs.
+// Nothing is dropped while the lists can't be read (offline, signed out).
+const Offline = {
+  ok: 'serviceWorker' in navigator && 'caches' in window && isSecureContext,
+  lists: new Set(store.get('offline', [])),
+  busy: false, again: false, progress: '',
+  has(key) { return this.lists.has(key); },
+  toggle(key) {
+    if (this.lists.has(key)) this.lists.delete(key);
+    else { this.lists.add(key); navigator.storage?.persist?.().catch(() => {}); }
+    store.set('offline', [...this.lists]);
+    rerender(); this.sync();
+  },
+  async wanted() {
+    const ids = new Set();
+    for (const k of [...this.lists]) {
+      if (k === 'liked') { for (const t of S.tracks.values()) if (t.liked) ids.add(t.id); continue; }
+      const pid = +k.replace(/^playlist:/, '');
+      if (!S.playlists.some((p) => p.id === pid)) { this.lists.delete(k); store.set('offline', [...this.lists]); continue; }
+      for (const t of (await api(`/api/playlists/${pid}`)).tracks) ids.add(t.id);
+    }
+    return ids;
+  },
+  async sync() {
+    if (!this.ok) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true;
+    try {
+      const want = new Map();
+      for (const id of await this.wanted()) {
+        const t = T(id); if (!t) continue;
+        want.set(new URL(streamUrl(t), location.href).href, true);
+        if (t.cover) want.set(new URL(`/cover/${t.id}`, location.href).href, false);
+      }
+      const cache = await caches.open('music-offline');
+      for (const req of await cache.keys()) if (!want.has(req.url)) await cache.delete(req);
+      const have = new Set((await cache.keys()).map((r) => r.url));
+      const todo = [...want.keys()].filter((u) => !have.has(u));
+      const songs = todo.filter((u) => want.get(u)).length;
+      let done = 0, failed = 0;
+      for (const u of todo) {
+        try { await cache.add(u); } catch { if (want.get(u)) failed++; }
+        if (want.get(u)) { done++; this.progress = `${done} of ${songs}`; drawOffline(); }
+      }
+      if (songs) toast(failed ? `Saved ${songs - failed} of ${plural(songs, 'song')} for offline; the rest next time` : `${plural(songs, 'song')} saved for offline`);
+    } catch { /* offline or signed out: the next sync */ }
+    this.busy = false; this.progress = ''; drawOffline();
+    if (this.again) { this.again = false; this.sync(); }
+  },
+};
+function offlineButton(key) {
+  if (!Offline.ok) return null;
+  return el('button', { type: 'button', class: `btn ghost offline-btn ${Offline.has(key) ? 'on' : ''}`, 'data-key': key, onclick: () => Offline.toggle(key) },
+    icon(Offline.has(key) ? 'checkCircle' : 'downloadCircle'), el('span'));
+}
+function drawOffline() {
+  for (const b of document.querySelectorAll('.offline-btn')) {
+    const on = Offline.has(b.dataset.key);
+    b.title = on ? 'Kept in this browser: plays without a connection. Click to stop.' : 'Keep these songs in this browser to play them offline';
+    b.querySelector('span').textContent = on ? (Offline.busy && Offline.progress ? `Saving ${Offline.progress}` : 'Offline') : 'Make available offline';
+  }
 }
 
 // ---------------------------------------------------------------- uploads ----
@@ -651,6 +771,12 @@ const YTP = {
     clearTimeout(this.guard); this.setPlaying(false);
     if (this.ok) try { this.player.stopVideo(); } catch { /* */ }
     if (!P.yt) return;
+    if (T(Q.current)?.radio) {
+      // not downloading, so nothing to wait for: on to the next song
+      toast('YouTube won\'t stream that one here; skipped');
+      setTimeout(() => { if (T(Q.current)?.video_id === vid) Q.next(true); }, 600);
+      return;
+    }
     Q.waiting = true;
     toast('YouTube won\'t stream this one here. It plays as soon as it\'s downloaded.');
     drawNowPlaying();
@@ -722,8 +848,16 @@ const Q = {
       YTP.play(t.video_id, time, autoplay);
     } else {
       YTP.stop();
-      audio.src = streamUrl(t);
-      if (time) audio.addEventListener('loadedmetadata', () => { audio.currentTime = time; }, { once: true });
+      if (NEXT.id === id && NEXT.el.getAttribute('src')) {
+        // loaded ahead: swap the two elements instead of starting a new request
+        const old = audio;
+        audio = NEXT.el; NEXT.el = old; NEXT.id = null;
+        old.pause(); old.removeAttribute('src'); old.load();
+        if (time) audio.currentTime = time; else if (audio.currentTime) audio.currentTime = 0;
+      } else {
+        audio.src = streamUrl(t);
+        if (time) audio.addEventListener('loadedmetadata', () => { audio.currentTime = time; }, { once: true });
+      }
       if (autoplay) audio.play().catch(() => {});
     }
     applyVolume();
@@ -783,7 +917,33 @@ const Q = {
     drawControls(); drawQueue(); this.save();
   },
   cycleRepeat() { this.repeat = { off: 'all', all: 'one', one: 'off' }[this.repeat]; drawControls(); this.save(); },
+  // The song that plays after this one, if it is known now.
+  following() {
+    if (this.repeat === 'one') return null;
+    const id = this.upNext[0] ?? (this.index + 1 < this.ctx.length ? this.ctx[this.index + 1] : this.repeat === 'all' && !this.shuffle ? this.ctx[0] : null);
+    return id == null ? null : S.bySource?.get(id) || id;
+  },
+  // A new list around the song already playing (a radio): it keeps playing, the list follows it.
+  adopt(ids, label, href) {
+    this.orig = ids.slice(); this.label = label; this.href = href;
+    this.ctx = this.shuffle ? [this.current, ...shuffled(ids.filter((id) => id !== this.current))] : ids.slice();
+    this.index = Math.max(0, this.ctx.indexOf(this.current));
+    drawQueue(); drawFull(); this.save();
+  },
 };
+
+// The next song, loaded ahead into the idle <audio> element once the current one is well under
+// way (not at once: it would compete with the song just started). Songs still on YouTube are not.
+const NEXT = { el: AUDIOS[1], id: null };
+function preloadNext() {
+  const id = Q.following(), t = id == null ? null : T(id);
+  if (!t || t.preview) {
+    if (NEXT.id != null) { NEXT.el.removeAttribute('src'); NEXT.el.load(); NEXT.id = null; }
+    return;
+  }
+  if (NEXT.id === t.id) return;
+  NEXT.id = t.id; NEXT.el.src = streamUrl(t); NEXT.el.load();
+}
 
 // volume: perceptual curve, and loudness levelling towards -14 LUFS (only ever turns down)
 let volume = store.get('volume', 0.8), muted = false;
@@ -802,10 +962,14 @@ $('mute').addEventListener('click', () => { muted = !muted; applyVolume(); });
 
 function onPlay() { Q.playing = true; drawControls(); markPlaying(); }
 function onPause() { Q.playing = false; drawControls(); markPlaying(); Q.save(); }
-audio.addEventListener('play', () => { if (!P.yt) onPlay(); });
-audio.addEventListener('pause', () => { if (!P.yt) onPause(); });
-audio.addEventListener('ended', () => { if (!P.yt) Q.next(true); });
-audio.addEventListener('error', () => {
+// Both elements get every listener; only the one playing (`audio`) counts.
+const onAudio = (type, fn) => AUDIOS.forEach((a) => a.addEventListener(type, (e) => { if (e.currentTarget === audio) fn(e); }));
+onAudio('play', () => { if (!P.yt) onPlay(); });
+onAudio('pause', () => { if (!P.yt) onPause(); });
+onAudio('ended', () => { if (!P.yt) Q.next(true); });
+// a song loaded ahead that fails is simply not used
+AUDIOS.forEach((a) => a.addEventListener('error', () => { if (a === NEXT.el) NEXT.id = null; }));
+onAudio('error', () => {
   if (!Q.current || P.yt || !audio.getAttribute('src')) return;
   const t = T(Q.current);
   // A browser that claims Opus/FLAC support but fails: try the AAC copy once.
@@ -821,9 +985,11 @@ function onTime() {
     api(`/api/tracks/${t.id}/play`, { body: {} }).then(() => { t.plays++; t.last_played = Date.now() / 1000 | 0; }).catch(() => {});
   }
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); Q.save(); }
+  if (t && !t.preview && P.time > 15) preloadNext();
+  syncLyrics();
 }
-audio.addEventListener('timeupdate', () => { if (!P.yt) onTime(); });
-audio.addEventListener('durationchange', () => { if (!P.yt) drawProgress(); });
+onAudio('timeupdate', () => { if (!P.yt) onTime(); });
+onAudio('durationchange', () => { if (!P.yt) drawProgress(); });
 addEventListener('pagehide', () => Q.save());
 
 let seeking = false;
@@ -870,13 +1036,16 @@ function drawNowPlaying() {
     el('div', { class: 'np-text', onclick: (e) => { if (!e.target.closest('a')) openFull(); } },
       el('b', {}, t.album && !t.preview ? el('a', { href: `#/album/${encodeURIComponent(albumKey(t))}`, text: t.title }) : t.title),
       el('small', {}, artistLinks(t.artist))),
-    t.preview ? null : iconBtn(t.liked ? 'heartFill' : 'heart', t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', () => like(t), t.liked ? 'liked' : ''),
+    t.preview ? (t.radio && !S.guest ? iconBtn('download', 'Download to your library', () => { t.radio = false; fetchNow(t); drawNowPlaying(); toast(`Downloading “${t.title}”`); }) : null)
+      : iconBtn(t.liked ? 'heartFill' : 'heart', t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', () => like(t), t.liked ? 'liked' : ''),
   );
   const q = $('quality'); q.hidden = false;
   if (t.preview) {
     q.textContent = Q.waiting ? 'Downloading…' : 'YouTube';
-    q.title = Q.waiting ? 'Plays as soon as the download finishes' : 'Streaming from YouTube while it downloads; switches to your copy when it lands';
+    q.title = Q.waiting ? 'Plays as soon as the download finishes' : t.radio ? 'Streaming from YouTube; download it to keep it'
+      : 'Streaming from YouTube while it downloads; switches to your copy when it lands';
   } else { q.textContent = quality(t); q.title = `Stored as ${quality(t)}${t.loudness != null ? ` · ${t.loudness} LUFS` : ''}`; }
+  drawLyrics();
   $('full-quality').textContent = q.textContent;
   document.title = `${t.title} · ${t.artist || 'Music'}`;
   const player = $('player'); player.style.removeProperty('--tint'); tint(player, t.cover ? t.id : null);
@@ -904,6 +1073,7 @@ $('full-close').append(icon('down')); $('full-close').onclick = closeFullPlayer;
 $('full-more').append(icon('more')); $('full-more').onclick = (e) => { const t = T(Q.current); if (t && !t.preview) trackMenu(e, t); };
 $('full-like').onclick = () => { const t = T(Q.current); if (t && !t.preview) like(t).then(drawFull); };
 $('full-queue').append(icon('queue')); $('full-queue').onclick = () => { closeFullPlayer(); toggleQueue(true); };
+$('full-lyrics').append(icon('mic')); $('full-lyrics').onclick = () => { closeFullPlayer(); toggleLyrics(true); };
 for (const p of ['', 'full-']) {
   $(p + 'pp').onclick = () => Q.toggle();
   $(p + 'next').onclick = () => Q.next();
@@ -923,11 +1093,76 @@ function markPlaying() {
   if (['library', 'liked', 'playlist', 'album', 'artist', 'home', 'search', 'remote-album'].includes(route().name)) rerender(true);
 }
 
-// queue panel
+// queue panel (it and the lyrics panel share the place beside the page: one at a time)
 function toggleQueue(force) {
   const q = $('queue'); q.hidden = force === undefined ? !q.hidden : !force;
   $('queue-btn').classList.toggle('on', !q.hidden);
+  if (!q.hidden && !$('lyrics').hidden) toggleLyrics(false);
   drawQueue();
+}
+
+// lyrics panel: LRCLIB's lyrics for the song playing, through the server (/api/lyrics), the
+// current line lit and kept in view when they are time-synced; a click on a line seeks to it.
+const L = { key: null, data: null, lines: [], at: -1, loading: false, error: null };
+function toggleLyrics(force) {
+  const p = $('lyrics'); p.hidden = force === undefined ? !p.hidden : !force;
+  $('lyrics-btn').classList.toggle('on', !p.hidden);
+  if (!p.hidden && !$('queue').hidden) toggleQueue(false);
+  drawLyrics();
+}
+$('lyrics-btn').append(icon('mic')); $('lyrics-btn').onclick = () => toggleLyrics();
+$('lyrics-close').append(icon('close')); $('lyrics-close').onclick = () => toggleLyrics(false);
+// "[01:02.50]line" (a line may carry several times) -> [{ t: seconds, text }], in time order
+function parseLrc(text) {
+  const out = [];
+  for (const line of (text || '').split(/\r?\n/)) {
+    const stamps = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+    const words = line.replace(/\[[^\]]*\]/g, '').trim();
+    for (const s of stamps) out.push({ t: Number(s[1]) * 60 + Number(s[2]), text: words });
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+async function loadLyrics(t) {
+  const key = `${t.artist}\n${t.title}\n${Math.round(t.duration || 0)}`;
+  if (L.key === key) return;
+  Object.assign(L, { key, data: null, lines: [], at: -1, loading: true, error: null });
+  try {
+    const q = new URLSearchParams({ artist: t.artist || '', title: t.title, album: t.album || '', duration: String(Math.round(t.duration || 0)) });
+    const d = await api(`/api/lyrics?${q}`);
+    if (L.key !== key) return;
+    L.data = d; L.lines = parseLrc(d.synced);
+  } catch (e) { if (L.key === key) L.error = e.message; }
+  if (L.key === key) { L.loading = false; drawLyrics(); }
+}
+function drawLyrics() {
+  if ($('lyrics').hidden) return;
+  const body = $('lyrics-body'), t = T(Q.current);
+  if (!t) return body.replaceChildren(el('p', { class: 'hint', text: 'Nothing playing' }));
+  loadLyrics(t);
+  if (L.loading) return body.replaceChildren(el('div', { class: 'empty' }, icon('spinner', 'spin')));
+  if (L.error) return body.replaceChildren(el('p', { class: 'hint', text: `Couldn't load lyrics: ${L.error}` }));
+  const d = L.data; if (!d) return;
+  if (!d.found) return body.replaceChildren(el('p', { class: 'hint', text: 'No lyrics found for this song.' }));
+  if (L.lines.length) {
+    L.at = -1;
+    body.replaceChildren(...L.lines.map((l) => el('p', { class: 'ly', text: l.text || '…', onclick: () => { P.time = l.t; } })));
+    syncLyrics();
+  } else if (d.plain) body.replaceChildren(el('p', { class: 'ly-plain', text: d.plain }));
+  else body.replaceChildren(el('p', { class: 'hint', text: 'Instrumental' }));
+}
+function syncLyrics() {
+  if (!L.lines.length || $('lyrics').hidden) return;
+  const now = P.time + 0.3;
+  let i = -1;
+  while (i + 1 < L.lines.length && L.lines[i + 1].t <= now) i++;
+  if (i === L.at) return;
+  const body = $('lyrics-body');
+  body.children[L.at]?.classList.remove('on');
+  L.at = i;
+  const line = body.children[i];
+  if (!line) return;
+  line.classList.add('on');
+  body.scrollTo({ top: line.offsetTop - body.clientHeight / 2 + line.offsetHeight / 2, behavior: 'smooth' });
 }
 $('queue-btn').append(icon('queue')); $('queue-btn').onclick = () => toggleQueue();
 $('queue-close').append(icon('close')); $('queue-close').onclick = () => toggleQueue(false);
@@ -960,6 +1195,7 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'ArrowLeft' && e.shiftKey) P.time = Math.max(0, P.time - 10);
   else if (e.key === '/') { e.preventDefault(); location.hash = '#/search'; setTimeout(() => searchInput?.focus()); }
   else if (e.key === 'Escape') { closeMenu(); closeFullPlayer(); }
+  else if (e.key === 'l' && !e.altKey) toggleLyrics();
 });
 
 // ---------------------------------------------------------------- sidebar ----
@@ -1005,7 +1241,7 @@ function render(soft = false) {
   const main = $('main');
   if (!soft && currentHash !== null) scrolls.set(currentHash, main.scrollTop);
   const view = { home: viewHome, search: viewSearch, library: viewLibrary, liked: viewLiked, downloads: viewDownloads, playlist: viewPlaylist,
-    album: viewAlbum, artist: viewArtist, 'remote-album': viewRemoteAlbum }[r.name] || viewHome;
+    album: viewAlbum, artist: viewArtist, 'remote-album': viewRemoteAlbum, scan: viewScan, duplicates: viewDuplicates }[r.name] || viewHome;
   const v = $('view');
   const top = main.scrollTop;
   const active = document.activeElement;
@@ -1023,9 +1259,16 @@ function render(soft = false) {
   else if (currentHash !== location.hash) main.scrollTop = scrolls.get(location.hash) || 0;
   currentHash = location.hash;
   drawSidebar();
+  drawOffline();
 }
 const rerender = (soft = true) => render(soft);
-addEventListener('hashchange', () => { closeMenu(); if (window.innerWidth <= 1100) toggleQueue(false); render(); if (route().name === 'downloads') poll(); });
+addEventListener('hashchange', () => {
+  closeMenu();
+  if (window.innerWidth <= 1100) { toggleQueue(false); toggleLyrics(false); }
+  if (route().name === 'scan') scanState.loaded = false;   // the latest report each time the page opens
+  render();
+  if (route().name === 'downloads') poll();
+});
 
 // ----------------------------------------------------------------- views -----
 function greeting() {
@@ -1204,7 +1447,10 @@ function viewLibrary(r) {
     el('button', { type: 'button', class: tab === k ? 'on' : '', text: label, onclick: () => { location.hash = `#/library?tab=${k}`; } })));
   const filter = el('input', { class: 'field', type: 'search', placeholder: 'Filter', value: filterVal, style: { 'max-width': '260px' }, 'aria-label': 'Filter library' });
   const head = el('div', { class: 'row-flex' }, el('h1', { text: 'Your Library', style: { 'font-size': '1.5em' } }), el('span', { class: 'spacer' }),
-    el('button', { class: 'btn ghost owner-only', type: 'button', onclick: () => $('file-input').click(), title: 'Add FLAC, MP3, M4A… files. Kept byte-for-byte.' }, icon('upload'), 'Upload'));
+    el('button', { class: 'btn ghost owner-only', type: 'button', onclick: () => $('file-input').click(), title: 'Add FLAC, MP3, M4A… files. Kept byte-for-byte.' }, icon('upload'), 'Upload'),
+    S.guest ? null : iconBtn('more', 'Library upkeep', (e) => menu(e, [
+      { label: 'Rescan the library folder', icon: 'folder', action: () => { location.hash = '#/scan'; } },
+      { label: 'Find duplicates', icon: 'copy', action: () => { location.hash = '#/duplicates'; } }])));
   const body = el('div', { style: { display: 'grid', gap: '16px' } });
   const draw = () => {
     const f = norm(filter.value);
@@ -1254,7 +1500,7 @@ function viewLiked() {
   const list = [...S.tracks.values()].filter((t) => t.liked).sort((a, b) => b.liked_at - a.liked_at);
   const ids = list.map((t) => t.id);
   return [hero({ art: likedArt(), kind: 'Playlist', title: 'Liked Songs', meta: [el('span', { text: `${plural(list.length, 'song')}${list.length ? `, ${longDur(list.reduce((a, t) => a + t.duration, 0))}` : ''}` })] }),
-    playActions(ids, 'Liked Songs', '#/liked'),
+    playActions(ids, 'Liked Songs', '#/liked', [offlineButton('liked')]),
     list.length ? trackList(list, { label: 'Liked Songs', href: '#/liked', showAdded: true, added: (t) => t.liked_at }) : el('p', { class: 'hint', text: 'Songs you like will appear here. Tap the heart on any song.' })];
 }
 
@@ -1285,10 +1531,26 @@ function viewPlaylist(r) {
     playlistCache.delete(id); await loadState(); rerender();
   };
   const firstCover = rows.find((t) => t.cover)?.id;
+  // A playlist imported from a link can take the songs added there since.
+  const sync = async (e) => {
+    const b = e.currentTarget; b.disabled = true;
+    try {
+      const r = await api(`/api/playlists/${id}/sync`, { body: {} });
+      if (r.checking) toast('Checking the playlist for new songs');
+      else toast(r.jobs.length ? `${plural(r.jobs.length, 'new song')} queued` : 'No new songs');
+      if (r.jobs.length) { S.activeJobs += r.jobs.length; drawBadge(); pollSoon(); }
+      await loadState(); rerender();
+    } catch (err) { toast(err.message); }
+    b.disabled = false;
+  };
+  const source = p.source_url ? (() => { try { return new URL(p.source_url).hostname.replace(/^(www|open|music)\./, ''); } catch { return 'the link'; } })() : null;
   return [
     hero({ art: mosaic(p.covers), kind: 'Playlist', title: p.name, editable: !S.guest, onRename: rename, tintId: firstCover,
-      meta: [el('span', { text: `${plural(rows.length, 'song')}${rows.length ? `, ${longDur(rows.reduce((a, t) => a + t.duration, 0))}` : ''}` })] }),
+      meta: [el('span', { text: `${plural(rows.length, 'song')}${rows.length ? `, ${longDur(rows.reduce((a, t) => a + t.duration, 0))}` : ''}` }),
+        source && !S.guest ? el('span', { class: 'hint', text: `· from ${source}${p.synced_at ? `, synced ${ago(p.synced_at)}` : ''}` }) : null] }),
     playActions(ids, p.name, href, [
+      offlineButton(`playlist:${id}`),
+      source && !S.guest ? el('button', { class: 'btn ghost', type: 'button', title: `Queue the songs added on ${source} since the last sync`, onclick: sync }, icon('retry'), 'Sync') : null,
       S.guest ? null : el('button', { class: 'btn ghost', type: 'button', onclick: () => { S.target = String(id); store.set('target', S.target); location.hash = '#/search'; } }, icon('plus'), 'Find songs'),
       iconBtn('more', 'More', (e) => menu(e, S.guest ? [{ label: 'Add all to queue', icon: 'queue', action: () => { Q.enqueue(ids); toast('Added to queue'); } }] : [
         { label: 'Rename', icon: 'edit', action: rename },
@@ -1349,6 +1611,103 @@ function viewArtist(r) {
   ];
 }
 
+// library rescan: files added, changed or deleted in the library folder outside this page
+const scanState = { report: null, timer: 0, loaded: false };
+async function loadScan() {
+  clearTimeout(scanState.timer);
+  try { scanState.report = await api('/api/library/scan'); } catch (e) { toast(e.message); }
+  scanState.loaded = true;
+  if (route().name !== 'scan') return;
+  rerender();
+  if (scanState.report?.running) { scanState.wasRunning = true; scanState.timer = setTimeout(loadScan, 1500); }
+  else if (scanState.wasRunning) { scanState.wasRunning = false; loadState().then(() => rerender()).catch(() => {}); }
+}
+function viewScan() {
+  if (!scanState.loaded) { loadScan(); return el('div', { class: 'empty' }, icon('spinner', 'spin')); }
+  const r = scanState.report || {};
+  const start = async (e) => {
+    e.currentTarget.disabled = true;
+    try { await api('/api/library/scan', { body: {} }); scanState.wasRunning = true; } catch (err) { toast(err.message); }
+    loadScan();
+  };
+  const out = [el('div', { class: 'row-flex' }, el('h1', { text: 'Rescan library folder', style: { 'font-size': '1.5em' } }), el('span', { class: 'spacer' }),
+    el('button', { class: 'btn accent', type: 'button', disabled: !!r.running, onclick: start }, icon(r.running ? 'spinner' : 'folder', r.running ? 'spin' : ''), r.running ? 'Scanning…' : 'Scan now')),
+  el('p', { class: 'hint', text: 'Adds audio files put into the library folder by hand, re-reads files that changed, and lists songs whose file is gone. Files changed in the last 15 minutes wait for the next scan.' })];
+  if (!r.started_at) return out;
+  out.push(el('div', { class: 'stats' },
+    el('span', {}, el('b', { text: r.files }), ' files'), el('span', {}, el('b', { text: r.added }), ' added'),
+    el('span', {}, el('b', { text: r.updated }), ' updated'), r.recent ? el('span', {}, el('b', { text: r.recent }), ' left for later') : null,
+    el('span', { text: r.running ? `${r.checked} of ${r.files} checked` : `finished ${ago(r.finished_at)}` })));
+  if (r.refused) out.push(el('p', { class: 'hint err', text: r.refused }));
+  if (r.errors?.length) out.push(el('div', { class: 'section-head' }, el('h2', { text: `Could not read ${plural(r.errors.length, 'file')}` })),
+    el('div', { class: 'scan-errors' }, r.errors.map((x) => el('code', { text: x }))));
+  if (r.missing?.length) {
+    const checks = new Map();
+    const removeMissing = async (e) => {
+      const ids = [...checks].filter(([, c]) => c.checked).map(([id]) => id);
+      if (!ids.length) return;
+      if (!await confirmBox(`Remove ${plural(ids.length, 'song')}?`, 'Their files are already gone; this removes them from the library and from every playlist.', 'Remove')) return;
+      e.target.disabled = true;
+      try {
+        const x = await api('/api/library/missing', { body: { ids } });
+        toast(`Removed ${plural(x.removed.length, 'song')}${x.kept.length ? `; ${x.kept.length} came back and stay` : ''}`);
+        x.removed.forEach((id) => Q.forget(id));
+        await loadState(); await loadScan();
+      } catch (err) { toast(err.message); e.target.disabled = false; }
+    };
+    out.push(el('div', { class: 'section-head' }, el('h2', { text: `${plural(r.missing.length, 'song')} without a file` }), el('span', { class: 'spacer' }),
+      el('button', { class: 'btn ghost', type: 'button', disabled: !!r.running, onclick: removeMissing }, icon('trash'), 'Remove checked')),
+    el('div', { class: 'tracks compact' }, r.missing.map((m) => {
+      const c = el('input', { type: 'checkbox', checked: true, 'aria-label': `Remove ${m.title}` }); checks.set(m.id, c);
+      return el('label', { class: 'tr missing' }, el('div', { class: 'n' }, c),
+        el('div', { class: 't nocover' }, el('div', { class: 'tt' }, el('span', { class: 'title-text', text: m.title }), el('div', { class: 'sub' }, el('span', { text: [m.artist, m.album].filter(Boolean).join(' · ') })))));
+    })));
+  } else if (!r.running && !r.refused) out.push(el('p', { class: 'hint', text: 'Every song in the library has its file.' }));
+  return out;
+}
+
+// duplicates: the same song stored more than once; keep one, the others fold into it
+const dupState = { groups: null, loading: false };
+function loadDuplicates() {
+  dupState.loading = true;
+  api('/api/duplicates').then((j) => { dupState.groups = j.groups; }).catch((e) => toast(e.message))
+    .finally(() => { dupState.loading = false; if (route().name === 'duplicates') rerender(); });
+}
+function viewDuplicates() {
+  if (!dupState.groups && !dupState.loading) loadDuplicates();
+  const head = [el('div', { class: 'row-flex' }, el('h1', { text: 'Duplicates', style: { 'font-size': '1.5em' } }), el('span', { class: 'spacer' }),
+    iconBtn('retry', 'Look again', () => { dupState.groups = null; loadDuplicates(); rerender(); })),
+  el('p', { class: 'hint', text: 'Songs with the same artist, title and length. Keep the copy you want; the others are deleted, and their playlist places, plays and likes move to it.' })];
+  if (!dupState.groups) return [...head, el('div', { class: 'empty' }, icon('spinner', 'spin'))];
+  if (!dupState.groups.length) return [...head, el('div', { class: 'empty' }, icon('checkCircle'), el('p', { text: 'No duplicates.' }))];
+  return [...head, ...dupState.groups.map((g, gi) => {
+    let keep = g[0].id;
+    const merge = async (e) => {
+      const remove = g.map((t) => t.id).filter((id) => id !== keep);
+      const kept = g.find((t) => t.id === keep);
+      const others = remove.length === 1 ? 'The other copy and its file' : `The ${remove.length} other copies and their files`;
+      if (!await confirmBox(`Keep one copy of “${kept.title}”?`, `${others} will be deleted.`, 'Keep this one')) return;
+      e.target.disabled = true;
+      try {
+        const r = await api('/api/duplicates/merge', { body: { keep, remove } });
+        r.removed.forEach((id) => Q.forget(id));
+        dupState.groups.splice(gi, 1);
+        await loadState(); rerender(); toast('Merged');
+      } catch (err) { toast(err.message); e.target.disabled = false; }
+    };
+    return el('div', { class: 'dup' },
+      g.map((t, i) => {
+        const radio = el('input', { type: 'radio', name: `dup-${gi}`, checked: i === 0, onchange: () => { keep = t.id; } });
+        const local = T(t.id) || t;
+        return el('label', { class: 'dup-row' }, radio, cover(local),
+          el('div', { class: 'tt' }, el('b', { text: t.title }), el('small', { text: [t.artist, t.album, t.source === 'upload' || t.source === 'file' ? 'your file' : t.source].filter(Boolean).join(' · ') })),
+          el('span', { class: 'tag', text: quality(t) }), el('small', { class: 'muted', text: `${dur(t.duration)} · ${plural(t.plays, 'play')}` }),
+          iconBtn('play', 'Play this copy', () => Q.playList([t.id], 0, t.title, '#/duplicates')));
+      }),
+      el('div', { class: 'dup-acts' }, el('button', { class: 'btn ghost', type: 'button', onclick: merge }, icon('check'), 'Keep the selected copy')));
+  })];
+}
+
 function viewDownloads() {
   const wrap = el('div', { class: 'jobs', id: 'jobs' });
   setTimeout(drawJobs);
@@ -1393,5 +1752,12 @@ function drawJobs() {
   Q.restore();
   render();
   poll();
-  setInterval(() => { if (!document.hidden && !S.activeJobs) loadState().then(() => { if (route().name !== 'search') rerender(); }).catch(() => {}); }, 60000);
+  if (Offline.ok) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    setTimeout(() => Offline.sync(), 3000);
+  }
+  setInterval(() => {
+    if (document.hidden || S.activeJobs) return;
+    loadState().then(() => { if (route().name !== 'search') rerender(); if (Offline.lists.size) Offline.sync(); }).catch(() => {});
+  }, 60000);
 })();

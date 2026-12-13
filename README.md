@@ -57,6 +57,10 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
   up to 500. Deezer short links (`link.deezer.com`) must be opened in a browser first and the full
   `deezer.com/track|album|playlist` address pasted.
 - Songs already in the library or already queued are reused, never downloaded twice.
+- **Sync** a playlist made from a Spotify, Deezer or YouTube playlist link: songs added there since are
+  queued into it (songs removed there stay here). Each song of the link is taken once.
+- **Radio** from any song: YouTube Music's list of songs like it, queued after it. Radio songs stream
+  from YouTube and are downloaded only when you press the download button beside them in the player.
 - Upload your own files by dragging them anywhere onto the page: FLAC, ALAC, WAV, MP3, Opus, AAC,
   AIFF, WavPack, APE, WebM and MKA, kept byte for byte (up to 2 GB per file).
 
@@ -67,13 +71,20 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
   queued. When the file lands, playback moves to the local copy at the same position. If YouTube will
   not embed a song, it starts as soon as the download finishes.
 - Queue, shuffle, repeat, liked songs, play counts, albums and artists.
+- Near-gapless playback: once a song is well under way, the next one loads into a second audio element,
+  and the two swap when it starts.
+- **Lyrics** from [LRCLIB](https://lrclib.net): time-synced lines follow the song (click one to jump
+  there); plain text when only that exists. The server fetches and caches them, so the page talks to
+  no one else.
+- **Available offline**: Liked Songs or any playlist can be kept in the browser (a service worker) and
+  played without a connection, seeking included. Turning it off frees the space.
 - Playlists: drag to reorder, drag songs onto a playlist in the sidebar, or turn an imported
   album or playlist into a new playlist.
 - Lock-screen and media-key controls (Media Session API).
 - Loudness levelling towards -14 LUFS (only ever turns loud tracks down).
 - Keyboard: <kbd>Space</kbd> play/pause, <kbd>Shift</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> seek 10 s,
   <kbd>Ctrl</kbd> or <kbd>Alt</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> previous/next, <kbd>/</kbd> search,
-  <kbd>Esc</kbd> close menus and the full player.
+  <kbd>L</kbd> lyrics, <kbd>Esc</kbd> close menus and the full player.
 - Installable to a phone's home screen (web app manifest).
 
 **Library**
@@ -81,6 +92,15 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
 - Edit tags (title, artist, album, album artist, track number, year) and delete tracks from the page.
 - Missing album, track number, year or cover are filled in from Deezer's public catalogue.
 - One cover per album (up to 1200 px), saved beside the files.
+- **Rescan the library folder** (Library, the menu beside Upload): files put in by hand are indexed,
+  files that changed are read again, and songs whose file is gone are listed for you to remove. A folder
+  that looks unmounted (no audio at all, or most of the library gone at once) removes nothing.
+- **Duplicates**: the same song stored twice (same artist, title and length) is listed; keep the copy
+  you want and the others are deleted, their playlist places, plays and likes moving to it.
+- After yt-dlp updates itself, downloads that failed in the last week are queued again, once per
+  yt-dlp version (not ones a newer yt-dlp can't fix, such as "no match").
+- The page loads the library once, then only what changed (`/api/state?since=`), compressed, and long
+  lists draw their rows as you scroll.
 
 ## How it works
 
@@ -90,6 +110,7 @@ flowchart LR
     G -->|X-Sphere-Auth v2| S[sphere-music<br/>:8860]
     S -->|search, albums| Y[YouTube Music<br/>web API]
     S -->|playlist import| SP[Spotify embed /<br/>Deezer API]
+    S -->|lyrics, cached| LR[LRCLIB]
     S -->|jobs| Q[(PostgreSQL<br/>index + queue)]
     S -->|2 workers| D[yt-dlp]
     D -->|via public-only proxy| N[Internet]
@@ -230,7 +251,9 @@ Fixed limits, in the code:
 | Upload size per file | 2 GB |
 | AAC cache | 2 GB |
 | Starts per job before it is marked failed | 3 |
-| Guest searches and album lookups | 30 per minute, all guests together |
+| Guest searches, album pages, radios and lyrics | 30 per minute, all guests together |
+| Files a rescan looks at | 200,000 |
+| Rescan: files changed this recently wait for the next one | 15 min |
 | Open connections | 512 |
 | Request head read timeout | 30 s |
 | Time to the response head (except uploads and streams) | 120 s |
@@ -247,8 +270,9 @@ Answers are JSON; errors are `{"error": "..."}`.
 | --- | --- | --- | --- |
 | GET | `/healthz` | open | `{"ok":bool,"build":{commit,dirty,built_at,source}}`; signed-in callers also get `tracks`, `queue`, `yt_dlp`, `database`. 503 until the database answers and yt-dlp is present. |
 | GET | `/`, `/app.js`, `/style.css`, ... | signed in | The web player (embedded in the binary). |
+| GET | `/sw.js` | signed in | The service worker (offline playlists). |
 | GET | `/manifest.json`, `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`, `/favicon.ico` | open | Web app manifest and icons. |
-| GET | `/api/state` | signed in | All tracks, playlists, active job count, library size, current user. |
+| GET | `/api/state[?since=]` | signed in | All tracks, playlists, active job count, library size, current user, and `rev`. With `since` (an earlier `rev`): only tracks added or changed after it and the ids of tracks deleted after it (`partial: true`; guests always get everything). |
 | PATCH | `/api/tracks/{id}` | owner; guests only `liked` | Like, or edit tags (`title`, `artist`, `album`, `album_artist`, `track_no`, `year`). |
 | DELETE | `/api/tracks/{id}` | owner | Delete a track, its file, cached copy and an unused cover. |
 | POST | `/api/tracks/{id}/play` | signed in | Count a play (ignored for guests). |
@@ -268,6 +292,14 @@ Answers are JSON; errors are `{"error": "..."}`.
 | POST | `/api/playlists/{id}/tracks` | owner | Add `track_ids`. |
 | DELETE | `/api/playlists/{id}/entries/{entry}` | owner | Remove one entry. |
 | POST | `/api/playlists/{id}/move` | owner | Move `entry` before `before` (or to the end when `before` is null). |
+| POST | `/api/playlists/{id}/sync` | owner | Queue the songs added to the playlist's source link since the last sync. |
+| GET | `/api/lyrics?artist=&title=&album=&duration=` | signed in | LRCLIB lyrics: `found`, `synced` (LRC), `plain`, `instrumental`. Cached; misses are asked again after 7 days. |
+| GET | `/api/radio?video_id=` or `?artist=&title=&duration=` | signed in | Songs like this one (YouTube Music's radio), marked like search results. |
+| GET | `/api/library/scan` | owner | The last (or running) rescan: counts, errors, songs without a file. |
+| POST | `/api/library/scan` | owner | Start a rescan of the library folder (202; 409 while one runs). |
+| POST | `/api/library/missing` | owner | Remove `ids` a scan found without a file (a file that is back is kept). |
+| GET | `/api/duplicates` | owner | Groups of tracks that look like the same song, best copy first. |
+| POST | `/api/duplicates/merge` | owner | Keep `keep`, fold `remove` into it (playlists, plays, likes) and delete them with their files. |
 | POST | `/api/upload` | owner | Multipart upload of audio files (bodies up to 4 GiB in all, 2 GB per file). |
 | GET | `/stream/{id}[?fmt=aac]` | signed in | The stored file with HTTP ranges; `fmt=aac` converts once for browsers without Opus/FLAC (owner only). |
 | GET | `/cover/{id}` | signed in | The track's cover image. |
@@ -282,7 +314,7 @@ get 403 on every write.
 | Caller | How it is recognised | What it may do |
 | --- | --- | --- |
 | **Owner** | `Host` is the public name, a valid v2 `X-Sphere-Auth` assertion that names that host, and its `sub` is an allowed owner id | Everything |
-| **Guest link** | Same, with `"guest"` in the assertion's `amr` (guest links carry the owner's `sub`) | Browse, play and like songs. Likes go to a separate guest set; plays are not counted; the owner's play counts, last-played times and likes are hidden. Searches share a budget of 30 per minute. No downloads, job list, uploads, tag edits or playlist changes, and no AAC conversions. |
+| **Guest link** | Same, with `"guest"` in the assertion's `amr` (guest links carry the owner's `sub`) | Browse, play and like songs, lyrics and radio. Likes go to a separate guest set; plays are not counted; the owner's play counts, last-played times and likes are hidden. Searches, album pages, radios and lyrics share a budget of 30 per minute. No downloads, job list, uploads, tag edits, playlist changes, rescans or duplicates, and no AAC conversions. |
 | **API key** | `"api"` in `amr` (keys made at the gateway's API host) | Read only |
 | **This machine** | `Host` is `127.0.0.1` or `localhost`, the connection comes from a loopback address, and no forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-*`, `Via`) is present | Read. Writes also need the `X-Music-Token` header with the local token. |
 
@@ -316,7 +348,7 @@ from pod addresses and are never "this machine", whatever `Host` they send.
   of being started again.
 - **Errors**: job errors shown in the page have local folder names replaced (`<data>`, `<library>`, `~`);
   internal errors go to the log only.
-- **Headers**: a strict Content-Security-Policy (`script-src 'self'`, no outside scripts; the
+- **Headers**: a strict Content-Security-Policy (`script-src 'self'` and `worker-src 'self'`, no outside scripts; the
   play-before-download player talks to YouTube's embed with `postMessage`), `X-Frame-Options: DENY`,
   `nosniff`, `no-referrer`, `noindex`.
 
@@ -334,6 +366,13 @@ schema, because the tests empty every table they see:
 ```sh
 MUSIC_TEST_DATABASE_URL='postgresql://u:p@localhost:5432/music?sslmode=disable&options=-c%20search_path%3Dmusic_test' cargo test
 ```
+
+The end-to-end test (rescan, `/api/state?since`, duplicates, through the real router; no port, no leader
+lock) also needs `ffmpeg` and `ffprobe` on `PATH`. Two tests ask the real YouTube Music and LRCLIB and
+are skipped unless asked for: `cargo test -- --ignored live_` (run them when radios or lyrics come back empty).
+
+JSON answers and the page's own files are gzip-compressed when the browser accepts it; streams and covers
+never are (ranges, and they are compressed already).
 
 The web player is plain HTML, CSS and JavaScript in [`web/`](web), embedded into the binary at
 build time. `index.html` links `app.js` and `style.css` as `?v=<hash>` with a one-year immutable
@@ -407,7 +446,10 @@ PostgreSQL rows that are not in the SQLite file; `--rename` renames `music.db` t
 │   ├── main.rs           server, routes, access guard, streaming, uploads, timeouts
 │   ├── db.rs             PostgreSQL pool, migrations, queries, leader lock
 │   ├── download.rs       job workers: yt-dlp, ffmpeg remux, covers, loudness, file naming
-│   ├── ytm.rs            YouTube Music search and album pages (its web API)
+│   ├── ytm.rs            YouTube Music search, album pages and radios (its web API)
+│   ├── scan.rs           library folder rescan
+│   ├── dupes.rs          duplicate finder
+│   ├── lyrics.rs         LRCLIB lyrics
 │   ├── spotify.rs        Spotify playlist/album/track lists (embed page)
 │   ├── deezer.rs         Deezer lists and metadata lookups (public API)
 │   ├── net.rs            public-address checks, DNS filter, yt-dlp proxy
@@ -415,7 +457,7 @@ PostgreSQL rows that are not in the SQLite file; `--rename` renames `music.db` t
 │   ├── sphere_auth.rs    gateway assertion verifier (generated, do not edit here)
 │   ├── sphere_kit.rs     shared helper (generated; not compiled into this binary)
 │   └── legacy.rs         SQLite importer (feature `legacy`)
-└── web/                  the player: index.html, app.js, style.css, manifest, icons
+└── web/                  the player: index.html, app.js, style.css, sw.js (offline), manifest, icons
 ```
 
 ## Troubleshooting

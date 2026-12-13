@@ -51,7 +51,49 @@ const MIGRATIONS: &[(i32, &str)] = &[(
     CREATE TABLE guest_likes(
         track_id BIGINT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
         liked_at BIGINT NOT NULL);",
+), (
+    2,
+    // rev: every insert, update and delete of a track takes the next number, so a page that has
+    // seen up to N asks only for what changed after N (/api/state?since=N).
+    // Playlists remember the link they were imported from and which of its songs were taken, so a
+    // sync queues only songs added there since. Lyrics from LRCLIB are cached, misses included.
+    "CREATE SEQUENCE track_rev;
+    ALTER TABLE tracks ADD COLUMN rev BIGINT NOT NULL DEFAULT nextval('track_rev');
+    CREATE INDEX tracks_rev ON tracks(rev);
+    CREATE TABLE deleted_tracks(id BIGINT PRIMARY KEY, rev BIGINT NOT NULL DEFAULT nextval('track_rev'));
+    CREATE INDEX deleted_tracks_rev ON deleted_tracks(rev);
+    CREATE FUNCTION tracks_bump() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.rev := nextval('track_rev'); RETURN NEW; END $$;
+    CREATE TRIGGER tracks_bump BEFORE UPDATE ON tracks FOR EACH ROW EXECUTE FUNCTION tracks_bump();
+    CREATE FUNCTION tracks_gone() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO deleted_tracks(id) VALUES (OLD.id) ON CONFLICT (id) DO UPDATE SET rev = nextval('track_rev');
+            RETURN OLD;
+        END $$;
+    CREATE TRIGGER tracks_gone AFTER DELETE ON tracks FOR EACH ROW EXECUTE FUNCTION tracks_gone();
+    ALTER TABLE playlists ADD COLUMN source_url TEXT, ADD COLUMN source_seen JSONB NOT NULL DEFAULT '[]',
+        ADD COLUMN synced_at BIGINT;
+    CREATE TABLE lyrics(
+        key TEXT PRIMARY KEY, found BOOLEAN NOT NULL, synced TEXT, plain TEXT,
+        instrumental BOOLEAN NOT NULL DEFAULT false, fetched_at BIGINT NOT NULL);",
 )];
+
+/// Changes a page may have missed: a write that took its number just before another one but
+/// committed after it. `since` reaches back this far, so such a row is sent again, never lost.
+const REV_OVERLAP: i64 = 64;
+
+/// Cached lyrics: found or not, LRC text, plain text, instrumental, when fetched.
+pub struct CachedLyrics {
+    pub found: bool,
+    pub synced: Option<String>,
+    pub plain: Option<String>,
+    pub instrumental: bool,
+    pub fetched_at: i64,
+}
+
+/// Errors that a newer yt-dlp can't fix: such failed jobs are not retried after an update.
+const NOT_RETRIED: &[&str] = &["no match on YouTube Music%", "stopped the server%", "%less than 5 GB free%", "%not an audio file%",
+    "job has nothing to download%"];
 
 /// A job may be started this many times; one still "running" after that many starts is the
 /// reason the server keeps stopping.
@@ -150,6 +192,16 @@ pub struct NewTrack {
     pub source: String,
     pub source_id: Option<String>,
     pub source_url: Option<String>,
+}
+
+/// What a file on disk is, for a rescan that found it changed.
+pub struct FileInfo {
+    pub size: i64,
+    pub duration: f64,
+    pub codec: String,
+    pub bitrate: Option<i64>,
+    pub sample_rate: Option<i64>,
+    pub loudness: Option<f64>,
 }
 
 /// `path` as stored: relative to the library with `/` separators when it is inside it.
@@ -386,6 +438,97 @@ impl Db {
         Ok(rows.iter().map(|r| track_row(&self.lib, r)).collect())
     }
 
+    /// The newest change number. Read it before the rows: anything written meanwhile has a
+    /// higher number and comes with the next `since`.
+    pub async fn rev(&self) -> Res<i64> {
+        let c = self.c().await?;
+        Ok(c.query_one("SELECT GREATEST((SELECT COALESCE(MAX(rev),0) FROM tracks), (SELECT COALESCE(MAX(rev),0) FROM deleted_tracks))", &[])
+            .await?
+            .get(0))
+    }
+
+    /// Tracks added or changed after `since`, and the ids of tracks deleted after it.
+    pub async fn changes_since(&self, since: i64) -> Res<(Vec<Track>, Vec<i64>)> {
+        let c = self.c().await?;
+        let from = since - REV_OVERLAP;
+        let rows = c.query(&format!("SELECT {TRACK_COLS} FROM tracks t WHERE t.rev > $1"), &[&from]).await?;
+        let gone = c.query("SELECT d.id FROM deleted_tracks d WHERE d.rev > $1 AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.id=d.id)", &[&from])
+            .await?;
+        Ok((rows.iter().map(|r| track_row(&self.lib, r)).collect(), gone.iter().map(|r| r.get(0)).collect()))
+    }
+
+    pub async fn library_bytes(&self) -> Res<i64> {
+        let c = self.c().await?;
+        Ok(c.query_one("SELECT COALESCE(SUM(size),0)::bigint FROM tracks", &[]).await?.get(0))
+    }
+
+    /// Whether any track's file is this one (absolute path).
+    pub async fn path_in_use(&self, abs: &str) -> Res<bool> {
+        let c = self.c().await?;
+        let rel = to_rel(&self.lib, abs);
+        Ok(c.query_opt("SELECT 1 FROM tracks WHERE path=$1 OR path=$2 LIMIT 1", &[&rel, &abs]).await?.is_some())
+    }
+
+    /// A file changed on disk (a rescan found another size): what it is now. Names, likes and plays stay.
+    pub async fn update_file_info(&self, id: i64, f: &FileInfo) -> Res<()> {
+        let c = self.c().await?;
+        c.execute(
+            "UPDATE tracks SET size=$2, duration=$3, codec=$4, bitrate=$5, sample_rate=$6, loudness=COALESCE($7, loudness) WHERE id=$1",
+            &[&id, &f.size, &f.duration, &f.codec, &f.bitrate, &f.sample_rate, &f.loudness],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Folds duplicates into `keep`: their playlist entries point at it, their plays add up, the
+    /// earliest like counts (the owner's and the guests'), then they are deleted. Returns the deleted
+    /// tracks (absolute paths) so their files can go too. Ids that don't exist are ignored.
+    pub async fn merge_tracks(&self, keep: i64, remove: &[i64]) -> Res<Vec<Track>> {
+        let remove: Vec<i64> = remove.iter().copied().filter(|r| *r != keep).collect();
+        let mut c = self.c().await?;
+        let tx = c.transaction().await?;
+        if tx.query_opt("SELECT 1 FROM tracks WHERE id=$1 FOR UPDATE", &[&keep]).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        tx.execute("UPDATE playlist_tracks SET track_id=$1 WHERE track_id = ANY($2)", &[&keep, &remove]).await?;
+        tx.execute(
+            "INSERT INTO guest_likes(track_id, liked_at) SELECT $1, MIN(liked_at) FROM guest_likes WHERE track_id = ANY($2)
+             HAVING COUNT(*) > 0 ON CONFLICT (track_id) DO UPDATE SET liked_at = LEAST(guest_likes.liked_at, EXCLUDED.liked_at)",
+            &[&keep, &remove],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE tracks k SET plays = k.plays + s.plays, last_played = GREATEST(k.last_played, s.lp),
+                liked = CASE WHEN k.liked <> 0 AND s.liked <> 0 THEN LEAST(k.liked, s.liked) WHEN k.liked <> 0 THEN k.liked ELSE s.liked END
+             FROM (SELECT COALESCE(SUM(plays),0)::bigint AS plays, MAX(last_played) AS lp, COALESCE(MIN(NULLIF(liked,0)),0)::bigint AS liked
+                   FROM tracks WHERE id = ANY($2)) s
+             WHERE k.id=$1",
+            &[&keep, &remove],
+        )
+        .await?;
+        let rows = tx.query(&format!("DELETE FROM tracks t WHERE t.id = ANY($1) RETURNING {TRACK_COLS}"), &[&remove]).await?;
+        tx.commit().await?;
+        Ok(rows.iter().map(|r| track_row(&self.lib, r)).collect())
+    }
+
+    // ------------------------------------------------------------ lyrics ----
+    pub async fn lyrics(&self, key: &str) -> Res<Option<CachedLyrics>> {
+        let c = self.c().await?;
+        let r = c.query_opt("SELECT found, synced, plain, instrumental, fetched_at FROM lyrics WHERE key=$1", &[&key]).await?;
+        Ok(r.map(|r| CachedLyrics { found: r.get(0), synced: r.get(1), plain: r.get(2), instrumental: r.get(3), fetched_at: r.get(4) }))
+    }
+
+    pub async fn put_lyrics(&self, key: &str, l: &CachedLyrics) -> Res<()> {
+        let c = self.c().await?;
+        c.execute(
+            "INSERT INTO lyrics(key, found, synced, plain, instrumental, fetched_at) VALUES($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (key) DO UPDATE SET found=$2, synced=$3, plain=$4, instrumental=$5, fetched_at=$6",
+            &[&key, &l.found, &l.synced, &l.plain, &l.instrumental, &l.fetched_at],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// (id, artist, title, duration) of every track, for matching a playlist import to the library.
     pub async fn track_names(&self) -> Res<Vec<(i64, String, String, f64)>> {
         let c = self.c().await?;
@@ -491,7 +634,8 @@ impl Db {
                     (SELECT COALESCE(array_agg(x.id ORDER BY x.p), '{}') FROM (
                         SELECT (array_agg(t.id ORDER BY pt.pos, pt.entry))[1] AS id, MIN(pt.pos) AS p
                         FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id
-                        WHERE pt.playlist_id=p.id AND t.cover IS NOT NULL GROUP BY t.cover ORDER BY 2 LIMIT 4) x)
+                        WHERE pt.playlist_id=p.id AND t.cover IS NOT NULL GROUP BY t.cover ORDER BY 2 LIMIT 4) x),
+                    p.source_url, p.synced_at
                  FROM playlists p ORDER BY p.updated_at DESC",
                 &[],
             )
@@ -501,9 +645,57 @@ impl Db {
             .map(|r| {
                 json!({"id": r.get::<_, i64>(0), "name": r.get::<_, String>(1), "description": r.get::<_, String>(2),
                     "created_at": r.get::<_, i64>(3), "updated_at": r.get::<_, i64>(4), "count": r.get::<_, i64>(5),
-                    "duration": r.get::<_, f64>(6), "covers": r.get::<_, Vec<i64>>(7)})
+                    "duration": r.get::<_, f64>(6), "covers": r.get::<_, Vec<i64>>(7),
+                    "source_url": r.get::<_, Option<String>>(8), "synced_at": r.get::<_, Option<i64>>(9)})
             })
             .collect())
+    }
+
+    /// A playlist made from a link: the link, and the keys of the songs taken from it.
+    pub async fn set_playlist_source(&self, id: i64, url: &str, keys: &[String]) -> Res<()> {
+        let c = self.c().await?;
+        c.execute("UPDATE playlists SET source_url=$2, source_seen=$3, synced_at=$4 WHERE id=$1", &[&id, &url, &json!(keys), &now()]).await?;
+        Ok(())
+    }
+
+    pub async fn playlist_source(&self, id: i64) -> Res<Option<String>> {
+        let c = self.c().await?;
+        Ok(c.query_opt("SELECT source_url FROM playlists WHERE id=$1", &[&id]).await?.and_then(|r| r.get(0)))
+    }
+
+    /// Marks these song keys as taken from the playlist's link; returns the ones it had not seen
+    /// before (one caller at a time, so two syncs at once never both queue a song).
+    pub async fn take_unseen(&self, id: i64, keys: &[String]) -> Res<Vec<String>> {
+        let mut c = self.c().await?;
+        let tx = c.transaction().await?;
+        let Some(r) = tx.query_opt("SELECT source_seen FROM playlists WHERE id=$1 FOR UPDATE", &[&id]).await? else {
+            return Ok(Vec::new());
+        };
+        let seen: Value = r.get(0);
+        let mut all: Vec<String> = seen.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+        let known: std::collections::HashSet<String> = all.iter().cloned().collect();
+        let mut fresh = Vec::new();
+        for k in keys {
+            if !known.contains(k) && !fresh.contains(k) {
+                fresh.push(k.clone());
+            }
+        }
+        all.extend(fresh.iter().cloned());
+        tx.execute("UPDATE playlists SET source_seen=$2, synced_at=$3 WHERE id=$1", &[&id, &json!(all), &now()]).await?;
+        tx.commit().await?;
+        Ok(fresh)
+    }
+
+    /// Takes keys back (their songs could not be queued), so the next sync tries them again.
+    pub async fn forget_seen(&self, id: i64, keys: &[String]) -> Res<()> {
+        let c = self.c().await?;
+        c.execute(
+            "UPDATE playlists SET source_seen = COALESCE((SELECT jsonb_agg(k) FROM jsonb_array_elements_text(source_seen) k WHERE NOT (k = ANY($2))), '[]')
+             WHERE id=$1",
+            &[&id, &keys],
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn playlist_tracks(&self, id: i64) -> Res<Vec<Value>> {
@@ -747,11 +939,44 @@ impl Db {
         Ok(())
     }
 
+    /// After yt-dlp updated itself to `version`: failed downloads from the last week go back in the
+    /// queue, each once per version, as many as the queue has room for. Failures a newer yt-dlp can't
+    /// fix (no match, no disk space...) stay. Returns how many were queued again.
+    pub async fn retry_after_update(&self, version: &str) -> Res<u64> {
+        let mut c = self.c().await?;
+        let tx = c.transaction().await?;
+        // the same lock as add_jobs: the room seen here is the room there is
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&(LOCK_KEY + 1)]).await?;
+        let active: i64 = tx.query_one("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')", &[]).await?.get(0);
+        let room = (MAX_QUEUED - active).max(0);
+        let patterns: Vec<String> = NOT_RETRIED.iter().map(|p| p.to_string()).collect();
+        let n = tx
+            .execute(
+                "UPDATE jobs SET status='queued', progress=0, error=NULL, finished_at=NULL, attempts=0,
+                    meta = meta || jsonb_build_object('auto_retry', $1::text)
+                 WHERE id IN (SELECT id FROM jobs WHERE status='failed' AND COALESCE(finished_at,0) > $2
+                     AND (meta->>'auto_retry') IS DISTINCT FROM $1 AND NOT (COALESCE(error,'') ILIKE ANY($3))
+                     ORDER BY id LIMIT $4)",
+                &[&version, &(now() - 7 * 86400), &patterns, &room],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
     /// Test databases only: empties every table.
     #[cfg(test)]
     pub async fn wipe(&self) -> Res<()> {
         let c = self.c().await?;
-        c.batch_execute("TRUNCATE guest_likes, playlist_tracks, playlists, jobs, tracks RESTART IDENTITY CASCADE").await?;
+        c.batch_execute("TRUNCATE guest_likes, playlist_tracks, playlists, jobs, tracks, deleted_tracks, lyrics RESTART IDENTITY CASCADE").await?;
+        Ok(())
+    }
+
+    /// Test databases only: a job's finish time, to make it look old.
+    #[cfg(test)]
+    pub async fn set_finished(&self, id: i64, at: i64) -> Res<()> {
+        let c = self.c().await?;
+        c.execute("UPDATE jobs SET finished_at=$2 WHERE id=$1", &[&id, &at]).await?;
         Ok(())
     }
 
@@ -775,7 +1000,7 @@ pub fn new_pos(lo: Option<f64>, hi: Option<f64>) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -827,7 +1052,7 @@ mod tests {
 
     /// MUSIC_TEST_DATABASE_URL (skipped without it), which must select the `music_test` schema
     /// (`&options=-c%20search_path%3Dmusic_test`): the tests empty every table they see.
-    async fn test_db() -> Option<(Db, tokio::sync::MutexGuard<'static, ()>)> {
+    pub(crate) async fn test_db() -> Option<(Db, tokio::sync::MutexGuard<'static, ()>)> {
         // one test at a time: they share the schema
         static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let held = ONE.lock().await;
@@ -936,5 +1161,116 @@ mod tests {
         let gone = db.delete_track(a).await.unwrap().unwrap();
         assert_eq!(gone.path, path);
         assert_eq!(db.playlist_tracks(p).await.unwrap().len(), 1);
+    }
+
+    fn song(lib: &Path, sid: &str, title: &str) -> NewTrack {
+        NewTrack {
+            title: title.into(), artist: "A".into(), album: String::new(), album_artist: "A".into(), track_no: None, year: None,
+            duration: 200.0, path: lib.join(format!("{sid}.opus")).to_string_lossy().into_owned(), cover: None, codec: "opus".into(),
+            bitrate: None, sample_rate: None, size: 10, loudness: None, source: "youtube".into(), source_id: Some(sid.into()), source_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_gets_only_what_changed_since_its_last_look() {
+        let Some((db, _held)) = test_db().await else { return };
+        let lib = db.lib().to_path_buf();
+        let old = db.insert_track(&song(&lib, "yt:old", "untouched")).await.unwrap().unwrap();
+        let a = db.insert_track(&song(&lib, "yt:a", "a")).await.unwrap().unwrap();
+        let b = db.insert_track(&song(&lib, "yt:b", "b")).await.unwrap().unwrap();
+        // push the untouched track's number out of the overlap window
+        for _ in 0..REV_OVERLAP + 5 {
+            db.played(a).await.unwrap();
+        }
+        let seen = db.rev().await.unwrap();
+        db.edit_track(a, &TrackEdit { title: Some("a2".into()), ..Default::default() }).await.unwrap();
+        db.delete_track(b).await.unwrap();
+        let (changed, deleted) = db.changes_since(seen).await.unwrap();
+        assert!(changed.iter().any(|t| t.id == a && t.title == "a2"), "an edit is sent");
+        assert!(!changed.iter().any(|t| t.id == old), "a track untouched for long is not");
+        assert_eq!(deleted, vec![b], "a deletion is sent as an id");
+        assert!(db.rev().await.unwrap() > seen);
+        assert_eq!(db.library_bytes().await.unwrap(), 20);
+    }
+
+    #[tokio::test]
+    async fn merging_duplicates_keeps_playlists_plays_and_likes() {
+        let Some((db, _held)) = test_db().await else { return };
+        let lib = db.lib().to_path_buf();
+        let keep = db.insert_track(&song(&lib, "yt:keep", "x")).await.unwrap().unwrap();
+        let dup = db.insert_track(&song(&lib, "upload:dup", "x")).await.unwrap().unwrap();
+        db.played(dup).await.unwrap();
+        db.played(dup).await.unwrap();
+        db.played(keep).await.unwrap();
+        db.edit_track(dup, &TrackEdit { liked: Some(true), ..Default::default() }).await.unwrap();
+        db.set_guest_like(dup, true).await.unwrap();
+        let p = db.create_playlist("mix").await.unwrap();
+        db.add_to_playlist(p, &[dup]).await.unwrap();
+
+        let gone = db.merge_tracks(keep, &[dup, keep, 424242]).await.unwrap();
+        assert_eq!(gone.iter().map(|t| t.id).collect::<Vec<_>>(), vec![dup]);
+        let k = db.track(keep).await.unwrap().unwrap();
+        assert_eq!(k.plays, 3);
+        assert!(k.liked, "the duplicate's like carries over");
+        assert!(db.guest_likes().await.unwrap().contains_key(&keep));
+        let ids: Vec<i64> = db.playlist_tracks(p).await.unwrap().iter().map(|v| v["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![keep], "the playlist now points at the kept copy");
+        assert!(db.track(dup).await.unwrap().is_none());
+        assert!(!db.path_in_use(&gone[0].path).await.unwrap());
+        assert!(db.path_in_use(&k.path).await.unwrap());
+        assert!(db.merge_tracks(999_999, &[keep]).await.unwrap().is_empty(), "keeping a track that isn't there deletes nothing");
+        assert!(db.track(keep).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_downloads_are_retried_once_per_yt_dlp_version() {
+        let Some((db, _held)) = test_db().await else { return };
+        let fixable = db.add_job(&json!({"kind": "song", "video_id": "aaaaaaaaaaa"})).await.unwrap();
+        let no_match = db.add_job(&json!({"kind": "match", "artist": "x", "title": "y"})).await.unwrap();
+        let old = db.add_job(&json!({"kind": "song", "video_id": "bbbbbbbbbbb"})).await.unwrap();
+        db.job_failed(fixable, "HTTP Error 403: Forbidden").await.unwrap();
+        db.job_failed(no_match, "no match on YouTube Music for x - y").await.unwrap();
+        db.job_failed(old, "HTTP Error 403: Forbidden").await.unwrap();
+        db.set_finished(old, now() - 8 * 86400).await.unwrap();
+
+        assert_eq!(db.retry_after_update("2026.12.10").await.unwrap(), 1);
+        let status = |jobs: &[Value], id: i64| jobs.iter().find(|j| j["id"] == id).unwrap()["status"].as_str().unwrap().to_string();
+        let jobs = db.jobs().await.unwrap();
+        assert_eq!((status(&jobs, fixable), status(&jobs, no_match), status(&jobs, old)), ("queued".into(), "failed".into(), "failed".into()));
+        // it fails again on the same version: not retried again until the next one
+        db.claim_job().await.unwrap();
+        db.job_failed(fixable, "HTTP Error 403: Forbidden").await.unwrap();
+        assert_eq!(db.retry_after_update("2026.12.10").await.unwrap(), 0);
+        assert_eq!(db.retry_after_update("2026.12.20").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_synced_playlist_queues_each_song_of_its_link_once() {
+        let Some((db, _held)) = test_db().await else { return };
+        let p = db.create_playlist("imported").await.unwrap();
+        assert_eq!(db.playlist_source(p).await.unwrap(), None);
+        db.set_playlist_source(p, "https://open.spotify.com/playlist/abc", &["a|one".into()]).await.unwrap();
+        assert_eq!(db.playlist_source(p).await.unwrap().as_deref(), Some("https://open.spotify.com/playlist/abc"));
+        let keys: Vec<String> = ["a|one", "b|two", "b|two", "c|three"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(db.take_unseen(p, &keys).await.unwrap(), vec!["b|two".to_string(), "c|three".to_string()]);
+        assert!(db.take_unseen(p, &keys).await.unwrap().is_empty(), "the next sync finds nothing new");
+        db.forget_seen(p, &["c|three".into()]).await.unwrap();
+        assert_eq!(db.take_unseen(p, &keys).await.unwrap(), vec!["c|three".to_string()], "a song that couldn't be queued comes again");
+        let pl = db.playlists().await.unwrap();
+        assert_eq!(pl[0]["source_url"], "https://open.spotify.com/playlist/abc");
+        assert!(pl[0]["synced_at"].as_i64().is_some());
+        assert!(db.take_unseen(999_999, &keys).await.unwrap().is_empty(), "no such playlist");
+    }
+
+    #[tokio::test]
+    async fn lyrics_are_cached_hits_and_misses() {
+        let Some((db, _held)) = test_db().await else { return };
+        assert!(db.lyrics("k").await.unwrap().is_none());
+        db.put_lyrics("k", &CachedLyrics { found: false, synced: None, plain: None, instrumental: false, fetched_at: 5 }).await.unwrap();
+        assert!(!db.lyrics("k").await.unwrap().unwrap().found);
+        db.put_lyrics("k", &CachedLyrics { found: true, synced: Some("[00:01.00] hi".into()), plain: None, instrumental: false, fetched_at: 9 })
+            .await.unwrap();
+        let l = db.lyrics("k").await.unwrap().unwrap();
+        assert_eq!((l.found, l.synced.as_deref(), l.fetched_at), (true, Some("[00:01.00] hi"), 9));
     }
 }

@@ -250,6 +250,47 @@ pub async fn album(http: &reqwest::Client, browse_id: &str) -> Result<AlbumPage,
     Ok(p)
 }
 
+/// Songs like this one: YouTube Music's radio for a song (its "up next" list), without the song itself.
+pub async fn radio(http: &reqwest::Client, video_id: &str) -> Result<Vec<Song>, String> {
+    let v = call(http, "next", json!({"videoId": video_id, "playlistId": format!("RDAMVM{video_id}"), "isAudioOnly": true,
+        "enablePersistentPlaylistPanel": true, "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"})).await?;
+    Ok(parse_radio(&v, video_id))
+}
+
+/// The songs in a `next` answer's queue panel, in order, each once, the seed left out.
+pub fn parse_radio(v: &Value, seed: &str) -> Vec<Song> {
+    let mut items = Vec::new();
+    find(v, "playlistPanelVideoRenderer", &mut items);
+    let mut seen = std::collections::HashSet::from([seed.to_string()]);
+    let mut out = Vec::new();
+    for r in items {
+        let Some(video_id) = r["videoId"].as_str() else { continue };
+        if !seen.insert(video_id.to_string()) {
+            continue;
+        }
+        let mut s = Song { video_id: video_id.to_string(), title: text(&r["title"]), explicit: explicit(r), ..Default::default() };
+        let mut artists = Vec::new();
+        for seg in segments(&r["longBylineText"]) {
+            let t = seg_text(&seg);
+            if let Some(a) = seg.iter().find(|x| page_type(x) == "MUSIC_PAGE_TYPE_ALBUM") {
+                s.album = t;
+                s.album_id = a["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().map(String::from);
+            } else if (t.len() == 4 && t.chars().all(|c| c.is_ascii_digit())) || t.ends_with(" views") || t.ends_with(" plays") {
+                // the year, or a video's view count
+            } else if artists.is_empty() || seg.iter().any(|x| page_type(x) == "MUSIC_PAGE_TYPE_ARTIST") {
+                artists.push(t);
+            }
+        }
+        s.artist = artists.join(", ");
+        s.duration = parse_time(&text(&r["lengthText"])).unwrap_or(0.0);
+        s.cover = r["thumbnail"]["thumbnails"].as_array().and_then(|l| l.last()).and_then(|t| t["url"].as_str()).map(big_cover);
+        if !s.title.is_empty() {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Best YouTube Music song for "artist - title" (for playlist imports): prefers a duration
 /// within a few seconds of the original, then the first result.
 pub async fn best_match(http: &reqwest::Client, artist: &str, title: &str, duration: f64) -> Result<Option<Song>, String> {
@@ -276,4 +317,51 @@ pub async fn best_match(http: &reqwest::Client, artist: &str, title: &str, durat
 
 fn urldecode(s: &str) -> String {
     s.replace("%3D", "=")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(vid: &str, title: &str, byline: Value, len: &str) -> Value {
+        json!({"playlistPanelVideoRenderer": {"videoId": vid, "title": {"runs": [{"text": title}]}, "longBylineText": byline,
+            "lengthText": {"runs": [{"text": len}]}, "thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/x=w60-h60"}]}}})
+    }
+    fn artist(name: &str) -> Value {
+        json!({"text": name, "navigationEndpoint": {"browseEndpoint": {"browseEndpointContextSupportedConfigs":
+            {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}})
+    }
+
+    #[test]
+    fn a_radio_lists_each_song_once_without_the_seed() {
+        let dot = json!({"text": " • "});
+        let album = json!({"text": "Discovery", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_x",
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}});
+        let v = json!({"contents": {"tabs": [{"queue": [
+            item("seed0000000", "One More Time", json!({"runs": [artist("Daft Punk")]}), "5:20"),
+            item("aaaaaaaaaaa", "Digital Love", json!({"runs": [artist("Daft Punk"), dot.clone(), album, dot.clone(), {"text": "2001"}]}), "4:58"),
+            // wrapped, as YouTube Music sends some of them
+            {"playlistPanelVideoWrapperRenderer": {"primaryRenderer":
+                item("bbbbbbbbbbb", "Music Sounds Better", json!({"runs": [{"text": "Stardust"}, dot.clone(), {"text": "1.2M views"}]}), "4:21")}},
+            item("aaaaaaaaaaa", "Digital Love", json!({"runs": [artist("Daft Punk")]}), "4:58"),
+        ]}]}});
+        let songs = parse_radio(&v, "seed0000000");
+        let ids: Vec<&str> = songs.iter().map(|s| s.video_id.as_str()).collect();
+        assert_eq!(ids, ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
+        assert_eq!((songs[0].artist.as_str(), songs[0].album.as_str(), songs[0].duration), ("Daft Punk", "Discovery", 298.0));
+        assert_eq!(songs[0].album_id.as_deref(), Some("MPREb_x"));
+        assert_eq!(songs[1].artist, "Stardust", "a channel without a page type still names the artist");
+        assert!(songs[0].cover.as_deref().unwrap().ends_with("=w1200-h1200-l90-rj"));
+    }
+
+    /// Asks YouTube Music itself (network): `cargo test -- --ignored live_`. Run it when radios come back empty.
+    #[tokio::test]
+    #[ignore]
+    async fn live_radio_answers_with_songs() {
+        let http = reqwest::Client::builder().user_agent("Mozilla/5.0").build().unwrap();
+        let songs = radio(&http, "FGBhQbmPwH8").await.unwrap();   // Daft Punk, One More Time
+        assert!(songs.len() >= 10, "{} songs", songs.len());
+        assert!(songs.iter().all(|s| s.video_id.len() == 11 && !s.title.is_empty() && s.video_id != "FGBhQbmPwH8"));
+        assert!(songs.iter().filter(|s| !s.artist.is_empty() && s.duration > 0.0).count() * 10 >= songs.len() * 9, "{songs:#?}");
+    }
 }

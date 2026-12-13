@@ -34,6 +34,10 @@
     <div class="queue-head"><h2>Queue</h2><button class="icon-btn" id="queue-close" type="button" aria-label="Close queue"></button></div>
     <div class="queue-list" id="queue-list"></div>
   </aside>
+  <aside class="queue lyrics" id="lyrics" hidden>
+    <div class="queue-head"><h2>Lyrics</h2><button class="icon-btn" id="lyrics-close" type="button" aria-label="Close lyrics"></button></div>
+    <div class="lyrics-body" id="lyrics-body"></div>
+  </aside>
 </div>
 
 <footer class="player" id="player">
@@ -50,6 +54,7 @@
   </div>
   <div class="extra">
     <span class="tag quality" id="quality" hidden></span>
+    <button class="icon-btn" id="lyrics-btn" type="button" title="Lyrics" aria-label="Lyrics"></button>
     <button class="icon-btn" id="queue-btn" type="button" title="Queue" aria-label="Queue"></button>
     <button class="icon-btn" id="mute" type="button" title="Mute" aria-label="Mute"></button>
     <input class="range" id="volume" type="range" min="0" max="100" value="80" aria-label="Volume">
@@ -70,7 +75,7 @@
       <button class="icon-btn" id="full-next" type="button" aria-label="Next"></button>
       <button class="icon-btn" id="full-repeat" type="button" aria-label="Repeat"></button>
     </div>
-    <div class="row-flex"><span class="tag" id="full-quality"></span><span class="spacer"></span><button class="icon-btn" id="full-queue" type="button" aria-label="Queue"></button></div>
+    <div class="row-flex"><span class="tag" id="full-quality"></span><span class="spacer"></span><button class="icon-btn" id="full-lyrics" type="button" aria-label="Lyrics"></button><button class="icon-btn" id="full-queue" type="button" aria-label="Queue"></button></div>
   </div>
 </div>
 
@@ -86,5 +91,6 @@
 <div class="dropzone" id="dropzone" hidden>Drop audio files to add them to your library</div>
 <input type="file" id="file-input" accept="audio/*,.flac,.opus,.m4a,.wv,.ape,.mka" multiple hidden>
 <audio id="audio" preload="auto"></audio>
+<audio id="audio2" preload="auto"></audio>
 </body>
 </html>
