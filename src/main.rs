@@ -883,7 +883,7 @@ macro_rules! web {
 
 // index.html links these as /app.js?v=<hash of the file>, so a browser keeps them for a year and fetches them
 // again only when a build changes them. index.html itself stays no-cache, so it always names the current hash.
-const VERSIONED: [&str; 2] = ["app.js", "style.css"];
+const VERSIONED: [&str; 3] = ["app.js", "sphere-ui.css", "style.css"];
 
 static INDEX_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut html = String::from_utf8_lossy(web_file("index.html").expect("web/index.html").1).into_owned();
@@ -914,6 +914,8 @@ web! {
     // the service worker (offline lists): not versioned, so a new build reaches every browser
     "sw.js" => "text/javascript; charset=utf-8",
     "style.css" => "text/css; charset=utf-8",
+    // the shared spherein.space tokens (auth-spherein-space clients/sphere-ui.css), linked before style.css
+    "sphere-ui.css" => "text/css; charset=utf-8",
     "icon.svg" => "image/svg+xml",
     "manifest.json" => "application/manifest+json",
     "icon-192.png" => "image/png",
@@ -1772,6 +1774,14 @@ mod tests {
     fn pair() -> Ed25519KeyPair {
         let rng = ring::rand::SystemRandom::new();
         Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap()
+    }
+
+    #[test]
+    fn the_page_links_the_shared_tokens_before_its_own_styles_by_content_version() {
+        let html = INDEX_HTML.as_str();
+        let (ui, own) = (html.find("\"/sphere-ui.css?v=").expect("sphere-ui.css linked"), html.find("\"/style.css?v=").expect("style.css linked"));
+        assert!(ui < own, "sphere-ui.css comes first, so style.css can override a token");
+        assert!(web_file("sphere-ui.css").is_some_and(|(ty, body)| ty.starts_with("text/css") && !body.is_empty()));
     }
 
     #[test]
