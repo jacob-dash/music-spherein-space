@@ -357,7 +357,9 @@ impl Db {
     pub async fn migrate(&self) -> Res<()> {
         let mut c = self.c().await?;
         let tx = c.transaction().await?;
-        tx.batch_execute("SET LOCAL lock_timeout = '30s'").await?;
+        // statement_timeout too: the role's 15 s (k8s platform/pg-role-settings.sql) would cut a long migration, and
+        // it also counts a lock wait.
+        tx.batch_execute("SET LOCAL lock_timeout = '30s'; SET LOCAL statement_timeout = 0").await?;
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK_KEY]).await?;
         tx.batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())")
             .await?;
@@ -1063,6 +1065,22 @@ pub(crate) mod tests {
         db.migrate().await.unwrap();
         db.wipe().await.unwrap();
         Some((db, held))
+    }
+
+    /// The role's statement_timeout (Review 09) counts a lock wait too: a copy that waits for another one's migration
+    /// must not be cut off by it. 100 ms on the connection stands in for the role's 15 s.
+    #[tokio::test]
+    async fn migrate_waits_past_the_roles_statement_timeout() {
+        let Some((db, _held)) = test_db().await else { return };
+        let url = std::env::var("MUSIC_TEST_DATABASE_URL").unwrap();
+        let short = Db::new(&format!("{url}%20-c%20statement_timeout%3D100"), std::env::temp_dir().join("Sphere Music")).unwrap();
+        let mut c = db.c().await.unwrap();
+        let tx = c.transaction().await.unwrap();
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK_KEY]).await.unwrap();
+        let other = tokio::spawn(async move { short.migrate().await });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        tx.commit().await.unwrap();
+        other.await.unwrap().expect("migrate waited for the other copy");
     }
 
     #[tokio::test]
