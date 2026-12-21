@@ -1798,7 +1798,9 @@ mod tests {
         let me = json!({"sub": "1", "login": "o", "host": HOST, "iat": 1000, "exp": 1060, "amr": ["hwk"]});
         assert_eq!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 1030.0, true).unwrap()["sub"], "1");
         assert!(sphere_auth::verify(&public, &mint(&other, me.clone()), HOST, 1030.0, true).is_none());
-        assert!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 1061.0, true).is_none());
+        // taken up to CLOCK_SLACK (30 s) past exp, refused after that
+        assert!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 1061.0, true).is_some());
+        assert!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 1091.0, true).is_none());
         assert!(sphere_auth::verify(&public, &mint(&k, me.clone()), HOST, 969.0, true).is_none());
         // a token for another site, whatever Host the request claims
         let mut west = me.clone();
