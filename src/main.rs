@@ -545,6 +545,7 @@ fn app_router(app: Arc<App>) -> Router {
         .route("/stream/{id}", get(stream))
         .route("/cover/{id}", get(cover))
         .route("/healthz", get(healthz))
+        .route("/livez", get(livez))
         .layer(middleware::from_fn(guard))
         .layer(middleware::from_fn(deadline))
         // outermost: every answer gets them, refusals and time-outs included
@@ -626,7 +627,7 @@ async fn deadline(req: Request, next: Next) -> Response {
 // Loopback Host from a loopback peer = this PC; its writes also need the token in <data>\local-token.txt
 // (or MUSIC_LOCAL_TOKEN). In a pod the only loopback peer is `kubectl port-forward`: the gateway and other
 // pods come from pod addresses and are never "this PC", whatever Host they send.
-const OPEN: &[&str] = &["/healthz", "/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico"];
+const OPEN: &[&str] = &["/healthz", "/livez", "/manifest.json", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico"];
 
 /// Who a request is from, as the guard decided. Every route behind the guard can rely on it.
 #[derive(Clone, Debug)]
@@ -955,6 +956,12 @@ async fn healthz(State(app): State<Arc<App>>, who: Option<Extension<Who>>) -> Re
     let details = who.is_some().then(|| json!({"tracks": tracks, "queue": queued, "yt_dlp": v, "database": app.ready.load(Ordering::Relaxed)}));
     let body = healthz_body(ok, details);
     (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// The cluster's liveness probe: the process answers, nothing more. /healthz (readiness) asks the database, and a
+/// PostgreSQL restart must take the pod out of the Service, never restart it in a loop (that fixes nothing).
+async fn livez() -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({"ok": true}))).into_response()
 }
 
 /// The /healthz body: `ok` and which build runs for everyone, plus the details when given.
@@ -1910,6 +1917,19 @@ mod tests {
         let full = healthz_body(false, Some(json!({"tracks": 3, "queue": 0})));
         assert_eq!((full["ok"].clone(), full["tracks"].clone()), (json!(false), json!(3)));
         assert!(full["build"].is_object());
+    }
+
+    #[tokio::test]
+    async fn livez_answers_anyone_without_the_database() {
+        use tower::ServiceExt;
+        // The liveness probe comes from the kubelet: no sign-in, no Host the guard knows, not loopback.
+        let router: Router = Router::new().route("/livez", get(livez)).layer(middleware::from_fn(guard));
+        let mut req = axum::http::Request::builder().uri("/livez").body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut().insert(Peer(false));
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"ok": true}));
     }
 
     #[test]
