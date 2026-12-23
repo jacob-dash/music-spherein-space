@@ -17,6 +17,7 @@ mod net;
 mod owners;
 mod scan;
 mod sphere_auth;
+mod sphere_errors;
 mod sphere_kit;
 mod spotify;
 mod ytm;
@@ -451,6 +452,12 @@ async fn main() {
         let _ = LOG.set(Mutex::new(LogFiles { dir: paths.data.clone(), day: String::new(), file: None }));
     }
     std::panic::set_hook(Box::new(|p| log_line(&format!("panic: {p}"))));
+    sphere_errors::init("music", sphere_errors::Options {
+        build: sphere_kit::build_info()["commit"].as_str().map(str::to_string),
+        messages: true,
+        spool: Some(paths.data.join("errors.spool")),
+    });
+    sphere_errors::install_panic_hook();
     let _ = LOCAL_TOKEN.set(local_token(&paths.data));
     // A fresh volume gets the yt-dlp the image ships (it updates itself daily from there).
     if let (false, Ok(seed)) = (paths.ytdlp.exists(), std::env::var("MUSIC_YTDLP_SEED")) {
@@ -481,6 +488,7 @@ async fn main() {
     log!("library {} | data {} | ffmpeg {} | ffprobe {} | js {:?}", app.paths.library.display(), app.paths.data.display(),
         app.paths.ffmpeg.display(), app.paths.ffprobe.display(), app.paths.js_runtime);
 
+    sphere_errors::start(app.db.error_writer());
     tokio::spawn(keep_ytdlp_current(app.clone()));
     tokio::spawn(bring_up_database(app.clone()));
     let router = app_router(app.clone());
@@ -548,6 +556,7 @@ fn app_router(app: Arc<App>) -> Router {
         .route("/livez", get(livez))
         .layer(middleware::from_fn(guard))
         .layer(middleware::from_fn(deadline))
+        .layer(middleware::from_fn(record_errors))
         // outermost: every answer gets them, refusals and time-outs included
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
@@ -849,6 +858,25 @@ fn guest_lookup_allowed() -> bool {
     w.1 <= GUEST_LOOKUPS_PER_MIN
 }
 
+/// sphere_errors::report, or a test's own: (kind, message, method, route, traceparent).
+type Report = fn(&str, &str, &str, &str, &str);
+
+/// Records every 500 in sphere_errors, under the route's template (never the path that was asked for).
+async fn record_errors(req: Request, next: Next) -> Response {
+    record_with(sphere_errors::report, req, next).await
+}
+async fn record_with(report: Report, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
+    let trace = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let res = next.run(req).await;
+    if res.status() == StatusCode::INTERNAL_SERVER_ERROR {
+        let (kind, message) = res.extensions().get::<sphere_errors::Note>().map_or(("Answered500", ""), |n| (n.kind, n.message.as_str()));
+        report(kind, message, method.as_str(), &route, &trace);
+    }
+    res
+}
+
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
@@ -936,7 +964,9 @@ fn bad(msg: impl Into<String>) -> Response {
 fn ise(e: impl std::fmt::Display) -> Response {
     // The details (paths, SQL) go to the log, not to the browser.
     log!("internal error: {e}");
-    err(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong on the server (see the server log)")
+    let mut r = err(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong on the server (see the server log)");
+    r.extensions_mut().insert(sphere_errors::Note { kind: "InternalError", message: e.to_string() });
+    r
 }
 fn ok(v: Value) -> R {
     Ok(Json(v).into_response())
@@ -1789,6 +1819,25 @@ mod tests {
         let (ui, own) = (html.find("\"/sphere-ui.css?v=").expect("sphere-ui.css linked"), html.find("\"/style.css?v=").expect("style.css linked"));
         assert!(ui < own, "sphere-ui.css comes first, so style.css can override a token");
         assert!(web_file("sphere-ui.css").is_some_and(|(ty, body)| ty.starts_with("text/css") && !body.is_empty()));
+    }
+
+    /// A handler that fails is reported under its route's template, never the path or the query, and other answers are not.
+    #[tokio::test]
+    async fn a_500_is_reported_under_its_route_without_the_path_or_the_query() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn note(kind: &str, message: &str, method: &str, route: &str, trace: &str) {
+            SEEN.lock().unwrap().push(format!("{kind}|{message}|{method} {route}|{trace}"));
+        }
+        let router = Router::new()
+            .route("/api/thing/{id}", get(|| async { ise("no column x") }))
+            .route("/api/bare", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
+            .route("/api/fine", get(|| async { "ok" }))
+            .layer(middleware::from_fn(|req: Request, next: Next| record_with(note, req, next)));
+        for (path, status) in [("/api/thing/77001?q=secretword", 500), ("/api/bare", 500), ("/api/fine", 200), ("/api/none", 404)] {
+            let req = axum::http::Request::get(path).header("traceparent", "tp").body(axum::body::Body::empty()).unwrap();
+            assert_eq!(router.clone().oneshot(req).await.unwrap().status().as_u16(), status, "{path}");
+        }
+        assert_eq!(*SEEN.lock().unwrap(), ["InternalError|no column x|GET /api/thing/{id}|tp", "Answered500||GET /api/bare|tp"]);
     }
 
     #[test]

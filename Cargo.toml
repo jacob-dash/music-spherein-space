@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/jacob-dash/music-spherein-space"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "multipart"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "multipart", "matched-path"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "sync", "time", "net", "signal"] }
 tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
@@ -37,6 +37,8 @@ libc = "0.2"
 [dev-dependencies]
 # Already in the build (reqwest's gzip); the end-to-end test reads compressed answers with it.
 flate2 = "1"
+# sphere_errors.rs tests its waits on a paused clock.
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 legacy = ["dep:rusqlite"]

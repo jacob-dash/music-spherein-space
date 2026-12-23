@@ -14,6 +14,11 @@ machine (ports, paths, secrets, cluster) are in the owner's private notes (SPHER
 - The `legacy` feature (SQLite importer) is only for the Windows rollback build.
 - `.githooks/pre-push` runs clippy and the unit tests (`SPHERE_CHECKS=off` skips it).
 
+## Errors
+- Panics and 500s are recorded once per problem in the table `sphere_errors` (`src/sphere_errors.rs`, a generated copy:
+  change it in the auth repo's `clients/` and run `npm run clients:sync` there).
+- Report the route's template, never the path that was asked for.
+
 ## Deploy and rollback
 - Deploy: `apply-music.sh` in the cluster kit (build + apply). Rollback: `cutover-music.ps1 -Rollback` (and
   `-ToSqlite`). Only the owner deploys. See SPHERE.md.

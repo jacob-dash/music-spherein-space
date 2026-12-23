@@ -347,6 +347,21 @@ impl Db {
         &self.lib
     }
 
+    /// How sphere_errors writes: one statement through this pool; whether it worked.
+    pub fn error_writer(&self) -> impl Fn(&'static str, Option<String>) -> crate::sphere_errors::Writing + Send + Sync + 'static {
+        let pool = self.pool.clone();
+        move |sql, param| {
+            let pool = pool.clone();
+            Box::pin(async move {
+                let Ok(c) = pool.get().await else { return false };
+                match param {
+                    Some(p) => c.execute(sql, &[&p]).await.is_ok(),
+                    None => c.batch_execute(sql).await.is_ok(),
+                }
+            })
+        }
+    }
+
     async fn c(&self) -> Res<deadpool_postgres::Object> {
         Ok(self.pool.get().await?)
     }
