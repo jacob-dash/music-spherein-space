@@ -6,7 +6,7 @@
 'use strict';
 const SHELL = 'music-shell-v1';
 const MEDIA = 'music-offline';
-const SHELL_PATHS = new Set(['/', '/app.js', '/sphere-ui.css', '/style.css', '/manifest.json', '/icon.svg', '/icon-192.png', '/api/state']);
+const SHELL_PATHS = new Set(['/', '/app.js', '/core.js', '/sphere-ui.css', '/style.css', '/manifest.json', '/icon.svg', '/icon-192.png', '/api/state']);
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil((async () => {

@@ -912,7 +912,7 @@ macro_rules! web {
 
 // index.html links these as /app.js?v=<hash of the file>, so a browser keeps them for a year and fetches them
 // again only when a build changes them. index.html itself stays no-cache, so it always names the current hash.
-const VERSIONED: [&str; 3] = ["app.js", "sphere-ui.css", "style.css"];
+const VERSIONED: [&str; 4] = ["app.js", "core.js", "sphere-ui.css", "style.css"];
 
 static INDEX_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut html = String::from_utf8_lossy(web_file("index.html").expect("web/index.html").1).into_owned();
@@ -940,6 +940,8 @@ fn asset(name: &str) -> Response {
 web! {
     "index.html" => "text/html; charset=utf-8",
     "app.js" => "text/javascript; charset=utf-8",
+    // the player's rules without the page (queue, recovery), loaded before app.js; tests/web tests it
+    "core.js" => "text/javascript; charset=utf-8",
     // the service worker (offline lists): not versioned, so a new build reaches every browser
     "sw.js" => "text/javascript; charset=utf-8",
     "style.css" => "text/css; charset=utf-8",
@@ -1641,7 +1643,15 @@ struct StreamQ {
 /// The stored file as-is (HTTP ranges, so seeking works). `?fmt=aac` is for browsers that
 /// can't play Opus/FLAC (older Safari): a 256 kbit/s AAC copy, made once and cached.
 async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q): Query<StreamQ>, req: Request) -> Response {
-    let t = match app.db.track(id).await { Ok(Some(t)) => t, _ => return StatusCode::NOT_FOUND.into_response() };
+    let t = match app.db.track(id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        // never "no such song": the player passes over a song that is gone, but waits for a server in trouble
+        Err(e) => {
+            log!("stream {id}: {e}");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
     let path = PathBuf::from(&t.path);
     if q.fmt.as_deref() == Some("aac") && !["aac", "mp3"].contains(&t.codec.as_str()) {
         // Converting runs ffmpeg and fills the cache: the owner's alone (a guest gets the stored file).
@@ -2162,5 +2172,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&lib);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Not a check: the real router on a loopback port with a library of made-up songs, for the browser runs
+    /// (tests/browser/run.mjs starts it and kills it). Test database only; no leader lock, no downloads.
+    #[tokio::test]
+    #[ignore = "started by tests/browser/run.mjs"]
+    async fn serve_for_the_browser_runs() {
+        let (database, _held) = db::tests::test_db().await.expect("MUSIC_TEST_DATABASE_URL");
+        let port: u16 = std::env::var("MUSIC_BROWSER_PORT").unwrap().parse().unwrap();
+        let data = PathBuf::from(std::env::var("MUSIC_BROWSER_DATA").unwrap());
+        for d in ["cache", "tmp"] {
+            std::fs::create_dir_all(data.join(d)).unwrap();
+        }
+        let lib = database.lib().join("browser");
+        std::fs::create_dir_all(&lib).unwrap();
+        let paths = Paths { data: data.clone(), library: lib.clone(), tmp: data.join("tmp"), cache: data.join("cache"),
+            ytdlp: data.join("yt-dlp"), ffmpeg: real_tool("ffmpeg"), ffprobe: real_tool("ffprobe"), js_runtime: None };
+        // Uncompressed and long, so the browser never holds a whole song; the last two are short enough to end.
+        for (n, secs) in [120u32, 120, 120, 120, 120, 120, 5, 5].into_iter().enumerate() {
+            let file = lib.join(format!("{n}.wav"));
+            let mut c = tool(&paths.ffmpeg);
+            c.args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", &format!("sine=frequency={}:duration={secs}", 200 + n * 40),
+                "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"]).arg(&file);
+            assert!(download::run_capped(c, 60, 1 << 20).await.unwrap().status.success());
+            database.insert_track(&db::NewTrack {
+                title: format!("Song {}", n + 1), artist: if n % 2 == 0 { "Even" } else { "Odd" }.into(), album: "Tones".into(),
+                album_artist: "Various".into(), track_no: Some(n as i64 + 1), year: Some(2020), duration: secs as f64,
+                path: file.to_string_lossy().into_owned(), cover: None, codec: "pcm_s16le".into(), bitrate: Some(1_536_000),
+                sample_rate: Some(48000), size: std::fs::metadata(&file).unwrap().len() as i64, loudness: Some(-8.0),
+                source: "file".into(), source_id: Some(format!("file:{n}")), source_url: None,
+            }).await.unwrap();
+        }
+        let app = Arc::new(App { db: database, ready: AtomicBool::new(true), http: reqwest::Client::new(), paths, notify: tokio::sync::Notify::new(),
+            ytdlp_version: RwLock::new(String::new()), proxy_port: 0, leader: AtomicBool::new(false),
+            stop: tokio::sync::watch::channel(false).0, workers: Mutex::new(Vec::new()), scan: Mutex::new(scan::Report::default()) });
+        let _ = LOCAL_TOKEN.set("ab".repeat(32));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        serve(listener, app_router(app), std::future::pending()).await;
     }
 }

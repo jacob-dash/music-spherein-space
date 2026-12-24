@@ -108,11 +108,6 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('music.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('music.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
-function shuffled(a) {
-  a = a.slice();
-  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
-  return a;
-}
 const quality = (t) => {
   if (!t) return '';
   const c = (t.codec || '').toUpperCase();
@@ -730,7 +725,7 @@ function ytPlayer(frame, events) {
 // YouTube's embedded player, for songs that aren't downloaded yet. It sits invisible behind the
 // page and plays while the download runs; Q.handoff then moves playback to the local file.
 const YTP = {
-  player: null, ok: false, want: null, playing: false, tick: 0, guard: 0,
+  player: null, frame: null, ok: false, want: null, playing: false, tick: 0, guard: 0,
   async play(vid, start, autoplay) {
     this.want = { vid, start, autoplay }; this.setPlaying(false);
     clearTimeout(this.guard);
@@ -740,6 +735,7 @@ const YTP = {
         allow: 'autoplay; encrypted-media', referrerpolicy: 'strict-origin-when-cross-origin',
         src: `https://www.youtube.com/embed/?enablejsapi=1&playsinline=1&controls=0&disablekb=1&rel=0&origin=${encodeURIComponent(location.origin)}` });
       document.body.append(f);
+      this.frame = f;
       this.player = ytPlayer(f, {
         onReady: () => { this.ok = true; applyVolume(); this.sync(); },
         onStateChange: (e) => this.state(e.data),
@@ -754,7 +750,7 @@ const YTP = {
   },
   state(st) {
     if (!this.want) return;
-    if (st === 1) { clearTimeout(this.guard); this.setPlaying(true); }
+    if (st === 1) { clearTimeout(this.guard); if (P.yt) startAt = null; this.setPlaying(true); }
     else if (st === 2) this.setPlaying(false);
     else if (st === 0) { this.setPlaying(false); if (P.yt) Q.next(true); }
   },
@@ -767,18 +763,21 @@ const YTP = {
   },
   fail(vid) {
     if (!vid || this.want?.vid !== vid) return;
+    const at = P.time;
     clearTimeout(this.guard); this.setPlaying(false);
     if (this.ok) try { this.player.stopVideo(); } catch { /* */ }
-    if (!P.yt) return;
-    if (T(Q.current)?.radio) {
-      // not downloading, so nothing to wait for: on to the next song
-      toast('YouTube won\'t stream that one here; skipped');
-      setTimeout(() => { if (T(Q.current)?.video_id === vid) Q.next(true); }, 600);
-      return;
-    }
+    if (P.yt) Trouble.failed(at, true);
+  },
+  // The connection is there and YouTube still won't play it.
+  refused() {
     Q.waiting = true;
     toast('YouTube won\'t stream this one here. It plays as soon as it\'s downloaded.');
     drawNowPlaying();
+  },
+  // A player that never came up (no connection when it was made) is made again.
+  again(vid, start, autoplay) {
+    if (!this.ok) { this.frame?.remove(); this.player = this.frame = null; }
+    this.play(vid, start, autoplay);
   },
   stop() {
     this.want = null; clearTimeout(this.guard); this.setPlaying(false);
@@ -792,57 +791,61 @@ const YTP = {
   pause() { if (!this.want) return; if (this.ok) this.player.pauseVideo(); else this.want.autoplay = false; },
   volume(v) { if (this.ok) this.player.setVolume(Math.round(v * 100)); },
 };
+// The place a song starts from once its file is open. Until then the element says 0, and saving that would lose the place.
+let startAt = null;
 // Whichever engine plays the current song: the <audio> element, or YouTube for a preview.
 const P = {
   get yt() { return !!T(Q.current)?.preview; },
-  get paused() { return this.yt ? !YTP.playing : audio.paused; },
-  play() { if (this.yt) YTP.resume(); else audio.play().catch(() => {}); },
-  pause() { if (this.yt) YTP.pause(); else audio.pause(); },
-  get time() { return this.yt ? YTP.time() : audio.currentTime || 0; },
-  set time(v) { if (this.yt) YTP.seek(v); else audio.currentTime = v; },
+  get paused() { return Trouble.on ? !Trouble.want : this.yt ? !YTP.playing : audio.paused; },
+  play() { if (Trouble.on) Trouble.resume(); else if (this.yt) YTP.resume(); else audio.play().catch(() => {}); },
+  pause() { if (Trouble.on) Trouble.hold(); else if (this.yt) YTP.pause(); else audio.pause(); },
+  get time() { return startAt ?? ((this.yt ? YTP.time() : audio.currentTime) || 0); },
+  set time(v) {
+    if (startAt != null || Trouble.on) { startAt = v; if (this.yt && YTP.want) YTP.want.start = v; } else if (this.yt) YTP.seek(v); else audio.currentTime = v;
+  },
   get duration() { return (this.yt ? YTP.duration() : audio.duration) || 0; },
 };
+function openFile(url, at, autoplay) {
+  startAt = at || null;
+  moved = { at: null, when: 0 };
+  audio.src = url;
+  if (autoplay) audio.play().catch(() => {});
+}
 let swapTok = 0;
-const Q = {
-  ctx: [], orig: [], index: -1, upNext: [], current: null, label: '', href: '', shuffle: false, repeat: 'off', playing: false, counted: false, waiting: false,
+// The queue (core.js has its rules) and what playing from it does to the page.
+const Q = new (class extends Core.Queue {
+  constructor() {
+    super({ has: (id) => !!T(id), resolve: (id) => S.bySource?.get(id) || id });
+    this.playing = false; this.counted = false; this.waiting = false;
+  }
   save() {
     const used = new Set([...this.ctx, ...this.upNext, this.current]);
-    store.set('queue', { ctx: this.ctx, orig: this.orig, index: this.index, upNext: this.upNext, current: this.current, label: this.label,
-      href: this.href, shuffle: this.shuffle, repeat: this.repeat, time: P.time, previews: [...previews.values()].filter((x) => used.has(x.id)) });
-  },
+    store.set('queue', { ...this.state(), time: P.time, previews: [...previews.values()].filter((x) => used.has(x.id)) });
+  }
   restore() {
     const q = store.get('queue', null);
     if (!q) return;
     for (const x of q.previews || []) previews.set(x.id, { ...x, requested: false });
-    this.relink();
-    Object.assign(this, { ctx: q.ctx || [], orig: q.orig || [], index: q.index ?? -1, upNext: q.upNext || [], label: q.label || '', href: q.href || '', shuffle: !!q.shuffle, repeat: q.repeat || 'off' });
-    this.clean();
-    if (q.current && T(q.current)) this.load(q.current, q.time || 0, false);
-  },
-  clean() {
-    const ok = (id) => !!T(id);
-    const cur = this.ctx[this.index];
-    this.ctx = this.ctx.filter(ok); this.orig = this.orig.filter(ok); this.upNext = this.upNext.filter(ok);
-    this.index = Math.max(-1, this.ctx.indexOf(cur));
-  },
+    this.setState(q);
+    if (q.current && T(this.resolve(q.current))) this.load(q.current, q.time || 0, false);
+  }
   forget(id) {
-    if (this.current === id) { YTP.stop(); audio.pause(); audio.removeAttribute('src'); this.current = null; }
+    if (this.current === id) { YTP.stop(); Trouble.clear(); audio.pause(); audio.removeAttribute('src'); this.current = null; }
     S.tracks.delete(id); this.clean(); drawNowPlaying(); drawQueue();
-  },
+  }
   playList(ids, start, label, href) {
-    if (!ids.length) return;
-    start = Math.max(0, start);
-    this.orig = ids.slice(); this.label = label || ''; this.href = href || '';
-    if (this.shuffle) { this.ctx = [ids[start], ...shuffled(ids.filter((_, i) => i !== start))]; this.index = 0; }
-    else { this.ctx = ids.slice(); this.index = start; }
-    this.load(this.ctx[this.index], 0, true);
-  },
-  load(id, time = 0, autoplay = true) {
-    id = S.bySource?.get(id) || id;
+    const id = this.setList(ids, start, label, href);
+    if (id != null) this.load(id);
+  }
+  // auto: the player moved on by itself (a song ended or was passed over), nobody chose this song
+  load(id, time = 0, autoplay = true, auto = false) {
+    id = this.resolve(id);
     const t = T(id); if (!t) return;
+    Trouble.newSong(auto);
     this.current = id; this.counted = false; this.waiting = false; this.playing = false; swapTok++;
     if (t.preview) {
       audio.pause(); audio.removeAttribute('src'); audio.load();
+      startAt = time || null;
       fetchNow(t);
       YTP.play(t.video_id, time, autoplay);
     } else {
@@ -852,84 +855,138 @@ const Q = {
         const old = audio;
         audio = NEXT.el; NEXT.el = old; NEXT.id = null;
         old.pause(); old.removeAttribute('src'); old.load();
-        if (time) audio.currentTime = time; else if (audio.currentTime) audio.currentTime = 0;
-      } else {
-        audio.src = streamUrl(t);
-        if (time) audio.addEventListener('loadedmetadata', () => { audio.currentTime = time; }, { once: true });
-      }
-      if (autoplay) audio.play().catch(() => {});
+        startAt = null; moved = { at: null, when: 0 };
+        if (time && !audio.readyState) startAt = time; else if (time || audio.currentTime) audio.currentTime = time;
+        if (autoplay) audio.play().catch(() => {});
+      } else openFile(streamUrl(t), time, autoplay);
     }
     applyVolume();
     drawNowPlaying(); drawQueue(); markPlaying(); this.save();
-  },
+  }
   // Downloads that landed: queued previews become their library tracks.
   relink() {
-    const m = (id) => S.bySource?.get(id) || id;
-    this.ctx = this.ctx.map(m); this.orig = this.orig.map(m); this.upNext = this.upNext.map(m);
+    this.relinkIds();
     const cur = this.current;
-    if (cur != null && m(cur) !== cur && previews.has(cur)) this.handoff(cur, m(cur));
-  },
+    if (cur != null && this.resolve(cur) !== cur && previews.has(cur)) this.handoff(cur, this.resolve(cur));
+  }
   // The song finished downloading while YouTube streamed it: carry on from the same spot in the
   // local file. YouTube keeps playing until the file is ready, so the switch is nearly seamless.
   handoff(pid, lid) {
     const tok = ++swapTok;
     audio.addEventListener('canplay', () => {
       if (tok !== swapTok || this.current !== pid) return;
-      const playing = YTP.playing || this.waiting, at = this.waiting ? 0 : YTP.time();
-      this.current = lid; this.waiting = false;
-      YTP.stop();
+      const playing = YTP.playing || this.waiting || (Trouble.on && Trouble.want), at = this.waiting ? 0 : P.time;
+      this.current = lid; this.waiting = false; startAt = null;
+      YTP.stop(); Trouble.newSong(true);
       if (at) audio.currentTime = at;
       applyVolume();
       if (playing) audio.play().catch(() => {}); else this.playing = false;
       drawNowPlaying(); drawQueue(); markPlaying(); this.save();
     }, { once: true });
     audio.src = streamUrl(T(lid));
-  },
+  }
   toggle() {
     if (!this.current) {
       const ids = S.order; if (ids.length) this.playList(ids, 0, 'Library', '#/library');
       return;
     }
     if (P.paused) P.play(); else P.pause();
-  },
+  }
   next(auto = false) {
     if (auto && this.repeat === 'one') { P.time = 0; P.play(); return; }
-    if (this.upNext.length) return this.load(this.upNext.shift());
-    if (this.index + 1 < this.ctx.length) { this.index++; return this.load(this.ctx[this.index]); }
-    if (this.repeat === 'all' && this.ctx.length) {
-      if (this.shuffle) this.ctx = shuffled(this.orig);
-      this.index = 0; return this.load(this.ctx[0]);
-    }
-    if (auto) { P.pause(); P.time = 0; this.index = Math.max(0, this.index); }
-  },
+    const id = this.forward();
+    if (id != null) this.load(id, 0, true, auto);
+    else if (auto) { P.pause(); P.time = 0; }
+  }
   prev() {
-    if (P.time > 3 || this.index <= 0) { P.time = 0; return; }
-    this.index--; this.load(this.ctx[this.index]);
+    const id = P.time > 3 ? null : this.back();
+    if (id == null) P.time = 0; else this.load(id);
+  }
+  playNext(ids) { this.upNext.unshift(...ids); this.added(); }
+  enqueue(ids) { this.upNext.push(...ids); this.added(); }
+  added() { if (!this.current) this.next(); drawQueue(); this.save(); }
+  setShuffle(on) { this.reshuffle(on); drawControls(); drawQueue(); this.save(); }
+  cycleRepeat() { this.nextRepeat(); drawControls(); this.save(); }
+  adopt(ids, label, href) { this.adoptList(ids, label, href); drawQueue(); drawFull(); this.save(); }
+})();
+
+// A song that stopped with an error, or stalled. What to do is core.js's to say (Recovery); this asks the server whether
+// it is there, waits, and tries again. While `on`, the song and its place are kept (startAt) and `want` says whether
+// it plays once it can: the play button changes only that.
+const Trouble = {
+  rec: new Core.Recovery(), on: false, want: false, why: '', timer: 0, tok: 0, waited: false,
+  // the song or the page moved on: whatever was being tried is off
+  clear() { clearTimeout(this.timer); this.tok++; this.on = this.waited = false; this.why = ''; },
+  newSong(auto) { this.clear(); this.rec.song(); if (!auto) this.rec.chosen(); },
+  failed(at, want) {
+    if (this.on) return;
+    this.on = true; this.want = want; startAt = at || null;
+    this.check();
   },
-  playNext(ids) { this.upNext.unshift(...ids); if (!this.current) this.next(); drawQueue(); this.save(); },
-  enqueue(ids) { this.upNext.push(...ids); if (!this.current) this.next(); drawQueue(); this.save(); },
-  setShuffle(on) {
-    this.shuffle = on;
-    const cur = this.ctx[this.index];
-    if (on) { const rest = this.orig.filter((id) => id !== cur); this.ctx = cur != null ? [cur, ...shuffled(rest)] : shuffled(rest); this.index = cur != null ? 0 : -1; }
-    else { this.ctx = this.orig.slice(); this.index = this.ctx.indexOf(cur); }
-    drawControls(); drawQueue(); this.save();
+  async check() {
+    clearTimeout(this.timer);
+    const id = Q.current, t = T(id), tok = ++this.tok;
+    // a song on YouTube: whether this server answers says as well as anything whether there is a connection
+    const says = Core.verdict(await ask1(t.preview ? '/livez' : `/stream/${t.id}`));
+    if (tok !== this.tok || Q.current !== id) return;
+    const d = this.rec.decide(says, !S.guest && !['aac', 'mp3'].includes(t.codec));
+    if (d.act === 'wait') {
+      if (!this.waited && this.want) toast('No connection. Playing goes on when it\'s back.');
+      this.waited = true; this.why = 'wait';
+      Q.playing = this.want;
+      this.timer = setTimeout(() => this.check(), d.ms);
+      Q.save();
+      return drawNowPlaying();
+    }
+    const { waited, want } = this, at = P.time;
+    if (d.act === 'signin') {
+      this.why = 'signin'; this.want = Q.playing = false; Q.save();
+      toast('You are signed out. Press play to sign in again.');
+      return drawNowPlaying();
+    }
+    if (t.preview) {
+      this.clear();
+      if (waited) YTP.again(t.video_id, at, want);
+      else if (t.radio) this.passOver(t, this.rec.decide('gone').act, want);   // not downloading, so nothing to wait for
+      else YTP.refused();
+      return drawNowPlaying();
+    }
+    this.clear();
+    if (d.act === 'retry') openFile(this.rec.aac ? `/stream/${t.id}?fmt=aac` : streamUrl(t), at, want);
+    else if (d.act === 'aac') openFile(`/stream/${t.id}?fmt=aac`, at, want);
+    else this.passOver(t, d.act, want);
+    drawNowPlaying();
   },
-  cycleRepeat() { this.repeat = { off: 'all', all: 'one', one: 'off' }[this.repeat]; drawControls(); this.save(); },
-  // The song that plays after this one, if it is known now.
-  following() {
-    if (this.repeat === 'one') return null;
-    const id = this.upNext[0] ?? (this.index + 1 < this.ctx.length ? this.ctx[this.index + 1] : this.repeat === 'all' && !this.shuffle ? this.ctx[0] : null);
-    return id == null ? null : S.bySource?.get(id) || id;
+  passOver(t, act, want) {
+    if (!want) return;   // it only failed to load ahead of being played
+    const id = act === 'skip' ? Q.forward() : null;
+    if (id != null) { toast(`Couldn't play “${t.title}”; skipped`); Q.load(id, 0, true, true); return; }
+    toast(act === 'skip' ? `Couldn't play “${t.title}”` : 'Several songs in a row wouldn\'t play, so it stopped here.');
+    audio.pause(); Q.playing = false; Q.save();
   },
-  // A new list around the song already playing (a radio): it keeps playing, the list follows it.
-  adopt(ids, label, href) {
-    this.orig = ids.slice(); this.label = label; this.href = href;
-    this.ctx = this.shuffle ? [this.current, ...shuffled(ids.filter((id) => id !== this.current))] : ids.slice();
-    this.index = Math.max(0, this.ctx.indexOf(this.current));
-    drawQueue(); drawFull(); this.save();
+  resume() {
+    this.want = Q.playing = true; drawControls();
+    // signed out: api() leads to the sign-in page and back
+    if (this.why === 'signin') { Q.save(); api('/api/playlists').then(() => this.check(), () => {}); } else this.check();
   },
+  hold() { this.want = Q.playing = false; audio.pause(); drawControls(); Q.save(); },
 };
+// A short request that never throws: its Response, or null when there was no answer within 10 s.
+async function ask1(url) {
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const r = await fetch(url, { headers: { range: 'bytes=0-1' }, cache: 'no-store', redirect: 'manual', signal: ctl.signal });
+    r.body?.cancel().catch(() => {});
+    return r;
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+addEventListener('online', () => { if (Trouble.on && Trouble.why === 'wait') Trouble.check(); });
+// A connection that dies quietly gives no error for minutes: a song that was playing and has stood still for 15 s
+// without data is in trouble too. One that has not started yet may be waiting for its AAC copy to be made.
+let moved = { at: null, when: 0 };
+setInterval(() => {
+  if (!P.yt && !Trouble.on && Q.playing && !audio.paused && moved.at != null && audio.readyState < 3 && Date.now() - moved.when > 15000) Trouble.failed(P.time, true);
+}, 3000);
 
 // The next song, loaded ahead into the idle <audio> element once the current one is well under
 // way (not at once: it would compete with the song just started). Songs still on YouTube are not.
@@ -964,17 +1021,15 @@ function onPause() { Q.playing = false; drawControls(); markPlaying(); Q.save();
 // Both elements get every listener; only the one playing (`audio`) counts.
 const onAudio = (type, fn) => AUDIOS.forEach((a) => a.addEventListener(type, (e) => { if (e.currentTarget === audio) fn(e); }));
 onAudio('play', () => { if (!P.yt) onPlay(); });
-onAudio('pause', () => { if (!P.yt) onPause(); });
+onAudio('pause', () => { if (!P.yt && !Trouble.on) onPause(); });
 onAudio('ended', () => { if (!P.yt) Q.next(true); });
 // a song loaded ahead that fails is simply not used
 AUDIOS.forEach((a) => a.addEventListener('error', () => { if (a === NEXT.el) NEXT.id = null; }));
 onAudio('error', () => {
-  if (!Q.current || P.yt || !audio.getAttribute('src')) return;
-  const t = T(Q.current);
-  // A browser that claims Opus/FLAC support but fails: try the AAC copy once.
-  if (t && !audio.src.includes('fmt=aac')) { const at = audio.currentTime; audio.src = `/stream/${t.id}?fmt=aac`; if (at) audio.currentTime = at; audio.play().catch(() => {}); return; }
-  toast('Could not play this track'); setTimeout(() => Q.next(true), 1000);
+  if (!T(Q.current) || P.yt || !audio.getAttribute('src')) return;
+  Trouble.failed(P.time, Q.playing || !audio.paused);
 });
+onAudio('loadedmetadata', () => { if (!P.yt && startAt != null) { audio.currentTime = startAt; startAt = null; } });
 let lastSave = 0;
 function onTime() {
   drawProgress();
@@ -987,7 +1042,17 @@ function onTime() {
   if (t && !t.preview && P.time > 15) preloadNext();
   syncLyrics();
 }
-onAudio('timeupdate', () => { if (!P.yt) onTime(); });
+onAudio('timeupdate', () => {
+  if (P.yt) return;
+  const at = audio.currentTime;
+  if (!audio.paused && !audio.seeking && audio.readyState > 2 && at !== moved.at) {
+    moved = { at, when: Date.now() };
+    Trouble.rec.playing(at);
+    // it stood still, and came back by itself while the server was being asked
+    if (Trouble.on && !audio.error) { Trouble.clear(); startAt = null; drawNowPlaying(); }
+  }
+  onTime();
+});
 onAudio('durationchange', () => { if (!P.yt) drawProgress(); });
 addEventListener('pagehide', () => Q.save());
 
@@ -1034,12 +1099,13 @@ function drawNowPlaying() {
     el('div', { onclick: openFull }, cover(t)),
     el('div', { class: 'np-text', onclick: (e) => { if (!e.target.closest('a')) openFull(); } },
       el('b', {}, t.album && !t.preview ? el('a', { href: `#/album/${encodeURIComponent(albumKey(t))}`, text: t.title }) : t.title),
-      el('small', {}, artistLinks(t.artist))),
+      Trouble.why === 'wait' ? el('small', { text: 'Waiting for the connection' }) : el('small', {}, artistLinks(t.artist))),
     t.preview ? (t.radio && !S.guest ? iconBtn('download', 'Download to your library', () => { t.radio = false; fetchNow(t); drawNowPlaying(); toast(`Downloading “${t.title}”`); }) : null)
       : iconBtn(t.liked ? 'heartFill' : 'heart', t.liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', () => like(t), t.liked ? 'liked' : ''),
   );
   const q = $('quality'); q.hidden = false;
-  if (t.preview) {
+  if (Trouble.why === 'wait') { q.textContent = 'No connection'; q.title = 'Carries on from the same spot when the connection is back'; }
+  else if (t.preview) {
     q.textContent = Q.waiting ? 'Downloading…' : 'YouTube';
     q.title = Q.waiting ? 'Plays as soon as the download finishes' : t.radio ? 'Streaming from YouTube; download it to keep it'
       : 'Streaming from YouTube while it downloads; switches to your copy when it lands';
@@ -1177,10 +1243,8 @@ function drawQueue() {
   const rest = Q.ctx.slice(Q.index + 1, Q.index + 61);
   list.replaceChildren(...[
     el('h3', { text: 'Now playing' }), Q.current ? item(Q.current, () => Q.toggle(), null, true) : el('p', { class: 'hint', text: 'Nothing playing' }),
-    Q.upNext.length ? [el('h3', { text: 'Next in queue' }), Q.upNext.map((id, i) => item(id, () => { Q.upNext.splice(0, i); Q.next(); }, () => { Q.upNext.splice(i, 1); drawQueue(); Q.save(); }))] : null,
-    rest.length ? [el('h3', { text: `Next from ${Q.label || 'list'}` }), rest.map((id, i) => item(id, () => { Q.index += i + 1; Q.load(Q.ctx[Q.index]); }, () => {
-      const at = Q.index + 1 + i; const [rm] = Q.ctx.splice(at, 1); const oi = Q.orig.indexOf(rm); if (oi >= 0) Q.orig.splice(oi, 1); drawQueue(); Q.save();
-    }))] : null,
+    Q.upNext.length ? [el('h3', { text: 'Next in queue' }), Q.upNext.map((id, i) => item(id, () => Q.load(Q.jumpNext(i)), () => { Q.dropNext(i); drawQueue(); Q.save(); }))] : null,
+    rest.length ? [el('h3', { text: `Next from ${Q.label || 'list'}` }), rest.map((id, i) => item(id, () => Q.load(Q.jumpList(i)), () => { Q.dropList(i); drawQueue(); Q.save(); }))] : null,
   ].flat(3).filter(Boolean));
 }
 
