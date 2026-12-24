@@ -834,21 +834,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A command line for this system's shell.
+    fn shell(windows: &str, unix: &str) -> Command {
+        let (sh, flag, line) = if cfg!(windows) { ("cmd", "/C", windows) } else { ("sh", "-c", unix) };
+        let mut c = Command::new(sh);
+        c.args([flag, line]);
+        c
+    }
+
     #[tokio::test]
     async fn a_tool_that_runs_too_long_is_stopped() {
         let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut c = Command::new("cmd");
-        c.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+        let c = shell("ping -n 30 127.0.0.1 >NUL", "exec sleep 30");
         let t = Instant::now();
         assert!(run_capped(c, 1, 1024).await.is_err());
-        assert!(t.elapsed() < Duration::from_secs(5));
+        // not at once either: that would be a shell that didn't start
+        assert!((Duration::from_millis(900)..Duration::from_secs(5)).contains(&t.elapsed()));
     }
 
     #[tokio::test]
     async fn too_much_output_is_refused() {
         let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut c = Command::new("cmd");
-        c.args(["/C", "for /L %i in (1,1,5000) do @echo 0123456789012345678901234567890123456789"]);
+        let c = shell("for /L %i in (1,1,5000) do @echo 0123456789012345678901234567890123456789",
+            "i=0; while [ $i -lt 5000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done");
         let r = run_capped(c, 20, 1000).await;
         assert!(matches!(r, Err(e) if e.contains("too large")));
     }
