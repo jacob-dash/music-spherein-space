@@ -1,0 +1,44 @@
+# The pre-push checks (.githooks/pre-push: clippy and tests), run on the owner's second PC by Gitea Actions. The hook
+# stays the source of what is checked; this file only gives it a clean Linux container. Kit and runner: the `ci`
+# repository, which also holds this template (templates/rust-checks.yaml): copy it to .gitea/workflows/checks.yaml.
+#
+# Branches named ci/... are for checking work without building on the PC that serves the sites:
+#   git push https://git.spherein.space/<owner>/<repo>.git HEAD:refs/heads/ci/<topic>     (Gitea only, delete it after)
+name: checks
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: sphere-ci
+    timeout-minutes: 45
+    container:
+      # The same digest the sites' Dockerfiles build with.
+      image: docker.io/library/rust:1.99-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates pkg-config >/dev/null
+          rustup component add clippy
+      # Plain git instead of actions/checkout: no third-party action runs with the repository's token.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+          # Written out: github.server_url is the address the runner uses, which serves no git.
+          REPO: https://git.spherein.space/${{ github.repository }}.git
+          SHA: ${{ github.sha }}
+        run: |
+          git init -q .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "$REPO" "$SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - name: Pre-push checks
+        run: sh .githooks/pre-push
