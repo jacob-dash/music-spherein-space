@@ -12,7 +12,9 @@ mod legacy;
 mod deezer;
 mod download;
 mod dupes;
+mod listening;
 mod lyrics;
+mod mixes;
 mod net;
 mod owners;
 mod scan;
@@ -522,6 +524,12 @@ fn app_router(app: Arc<App>) -> Router {
         .route("/api/state", get(state))
         .route("/api/tracks/{id}", axum::routing::patch(track_patch).delete(track_delete))
         .route("/api/tracks/{id}/play", post(track_played))
+        .route("/api/plays", post(listening::plays_add))
+        .route("/api/history", get(listening::history))
+        .route("/api/lookback", get(listening::look_back))
+        .route("/api/mixes", get(listening::mixes_get))
+        .route("/api/session", get(listening::session_get).put(listening::session_put))
+        .route("/api/session/take", post(listening::session_take))
         .route("/api/search", get(search))
         .route("/api/album/{id}", get(album))
         .route("/api/download", post(download_one))
@@ -822,7 +830,8 @@ async fn guard(mut req: Request, next: Next) -> Response {
         return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60"), (header::CACHE_CONTROL, "no-store")],
             Json(json!({"error": "too many searches from guest links; wait a minute"}))).into_response();
     } else if who.as_ref().is_some_and(|w| w.guest) && owner_reads(&path) {
-        // Download history names sources and links; scans and duplicates are library upkeep: the owner's alone.
+        // Download history names sources and links, scans and duplicates are library upkeep, and what the owner
+        // listens to is nobody else's business.
         return forbidden("guest links can listen and like songs, nothing else");
     } else if cross && (path.starts_with("/stream/") || path.starts_with("/cover/")) {
         // Another site embedding a stream (or making the server transcode one) with your sign-in.
@@ -842,7 +851,7 @@ fn guest_lookup(path: &str) -> bool {
 /// Reads only the owner may make (guests get 403).
 fn owner_reads(path: &str) -> bool {
     let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
-    under("/api/jobs") || under("/api/library") || under("/api/duplicates")
+    ["/api/jobs", "/api/library", "/api/duplicates", "/api/history", "/api/lookback", "/api/mixes", "/api/session"].into_iter().any(under)
 }
 
 /// Searches and album pages guest links may open per minute, all guests together.
@@ -912,7 +921,7 @@ macro_rules! web {
 
 // index.html links these as /app.js?v=<hash of the file>, so a browser keeps them for a year and fetches them
 // again only when a build changes them. index.html itself stays no-cache, so it always names the current hash.
-const VERSIONED: [&str; 4] = ["app.js", "core.js", "sphere-ui.css", "style.css"];
+const VERSIONED: [&str; 5] = ["app.js", "core.js", "tv.js", "sphere-ui.css", "style.css"];
 
 static INDEX_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut html = String::from_utf8_lossy(web_file("index.html").expect("web/index.html").1).into_owned();
@@ -940,8 +949,10 @@ fn asset(name: &str) -> Response {
 web! {
     "index.html" => "text/html; charset=utf-8",
     "app.js" => "text/javascript; charset=utf-8",
-    // the player's rules without the page (queue, recovery), loaded before app.js; tests/web tests it
+    // the player's rules without the page (queue, recovery, listening), loaded before app.js; tests/web tests it
     "core.js" => "text/javascript; charset=utf-8",
+    // the shared TV / remote-control script (auth-spherein-space clients/tv.js)
+    "tv.js" => "text/javascript; charset=utf-8",
     // the service worker (offline lists): not versioned, so a new build reaches every browser
     "sw.js" => "text/javascript; charset=utf-8",
     "style.css" => "text/css; charset=utf-8",
@@ -1121,6 +1132,7 @@ pub async fn remove_track_files(app: &App, t: &Track) {
     }
 }
 
+/// A page from before play events (a tab left open, the rollback build's) still counts its plays here.
 async fn track_played(State(app): State<Arc<App>>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<i64>) -> R {
     if who.guest {
         // The owner's play counts and recently played are not a guest's to change.
@@ -1925,7 +1937,7 @@ mod tests {
             (Method::POST, "/api/download/album"), (Method::POST, "/api/jobs/clear"), (Method::POST, "/api/jobs/3/retry"),
             (Method::DELETE, "/api/jobs/3"), (Method::POST, "/api/playlists"), (Method::PATCH, "/api/playlists/1"),
             (Method::DELETE, "/api/playlists/1"), (Method::POST, "/api/playlists/1/tracks"), (Method::POST, "/api/playlists/1/move"),
-            (Method::DELETE, "/api/playlists/1/entries/2"), (Method::POST, "/api/tracks/x/play"), (Method::POST, "/api/tracks/1/play/x")] {
+            (Method::DELETE, "/api/playlists/1/entries/2"), (Method::POST, "/api/plays"), (Method::PUT, "/api/session"), (Method::POST, "/api/session/take"), (Method::POST, "/api/tracks/x/play"), (Method::POST, "/api/tracks/1/play/x")] {
             assert!(!guest_may(&m, p), "{m} {p}");
         }
     }
@@ -2024,7 +2036,7 @@ mod tests {
 
     #[test]
     fn upkeep_reads_are_the_owners_and_outside_lookups_share_the_guest_budget() {
-        for p in ["/api/jobs", "/api/jobs/3", "/api/library/scan", "/api/duplicates"] {
+        for p in ["/api/jobs", "/api/jobs/3", "/api/library/scan", "/api/duplicates", "/api/history", "/api/lookback", "/api/mixes", "/api/session"] {
             assert!(owner_reads(p), "{p}");
         }
         for p in ["/api/jobsx", "/api/state", "/api/lyrics", "/api/libraryx"] {

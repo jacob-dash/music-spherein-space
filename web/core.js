@@ -1,5 +1,6 @@
-// The player's rules without the page: what plays next, and what to do when a song won't play. Nothing here touches the
-// DOM, the network or a clock of its own, so tests/web checks it in plain Node; app.js does what it decides.
+// The player's rules without the page: what plays next, what to do when a song won't play, what counts as heard, and which
+// device holds the queue. Nothing here touches the DOM, the network or a clock of its own, so tests/web checks it in
+// plain Node; app.js does what it decides.
 'use strict';
 const Core = (() => {
   function shuffled(a, random = Math.random) {
@@ -133,6 +134,64 @@ const Core = (() => {
     return r.status >= 500 || r.status === 429 || r.status === 408 ? 'unreachable' : 'gone';
   }
 
-  return { shuffled, Queue, Recovery, verdict, MAX_BROKEN };
+  // ------------------------------------------------------------ listening ----
+  // One listen of one song: how much of it was really heard (jumps don't count) and how it ended.
+  class Listen {
+    constructor({ id, track, duration, now }) {
+      Object.assign(this, { id, track, duration, started: now, heard: 0, time: null, at: now });
+    }
+    // The song plays and is at `time` (s) when the clock says `now` (ms).
+    tick(time, now) {
+      const moved = time - (this.time ?? time), passed = this.at == null ? -9 : (now - this.at) / 1000;
+      if (moved > 0 && moved <= passed + 1.5) this.heard += moved;
+      this.time = time; this.at = now;
+    }
+    // It paused, stalled or jumped: the way from here to the next tick was not heard, however long it took.
+    broke() { this.at = null; }
+    // The server's rule for a play that counts (db.rs, record_plays).
+    get counts() { return this.heard > 30 || this.heard > this.duration / 2; }
+    // Leaving a song in its last seconds is hearing it to the end, not skipping it.
+    outcome(how) {
+      return how === 'skipped' && this.duration - (this.time || 0) <= Math.min(10, this.duration / 10) ? 'finished' : how;
+    }
+    entry(how) { return { id: this.id, track_id: this.track, started: this.started, listened: Math.round(this.heard * 10) / 10, outcome: this.outcome(how) }; }
+  }
+
+  // Plays on their way to the server. They stay (box: {get, set}, this browser's storage) until it has them, so plays
+  // made offline go out later. A play may be sent more than once, growing: the server keeps one row per id.
+  const MAX_WAITING = 3000;
+  class Outbox {
+    constructor(box) { this.box = box; }
+    all() { const a = this.box.get(); return Array.isArray(a) ? a : []; }
+    put(entry) {
+      const a = this.all().filter((x) => x.id !== entry.id);
+      a.push(entry);
+      this.box.set(a.slice(-MAX_WAITING));
+    }
+    batch(n) { return this.all().slice(0, n); }
+    // The server has these. One that grew meanwhile stays, to go again.
+    sent(batch) {
+      const had = new Map(batch.map((x) => [x.id, x]));
+      this.box.set(this.all().filter((x) => { const y = had.get(x.id); return !y || y.listened !== x.listened || y.outcome !== x.outcome; }));
+    }
+  }
+
+  // -------------------------------------------------- one queue, many devices ----
+  // Which device holds the server's queue, as this one last heard (listening.rs has the rules). `see` takes a session
+  // from any answer and says whether the queue was just taken away from here by the button on another device: only
+  // then must this one stop. Answers can arrive out of order: one older than what is known is ignored.
+  class Holder {
+    constructor(me) { this.me = me; this.held = false; this.epoch = -1; this.other = null; }
+    see(session) {
+      if (!session || session.epoch < this.epoch) return false;
+      const lost = this.held && session.device !== this.me && session.taken_from.includes(this.me);
+      this.epoch = session.epoch;
+      this.held = session.device === this.me;
+      this.other = this.held ? null : session;
+      return lost;
+    }
+  }
+
+  return { shuffled, Queue, Recovery, verdict, MAX_BROKEN, Listen, Outbox, Holder };
 })();
 if (typeof module !== 'undefined') module.exports = Core;

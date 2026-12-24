@@ -77,6 +77,144 @@ run('a server in trouble is waited for, not skipped over', async ({ open, proxy 
   await playing(page, 'Song 1');
 });
 
+run('songs kept offline play without a connection, and their plays arrive later', async ({ open, proxy }) => {
+  const page = await open();
+  await page.eval("Promise.all([...S.tracks.values()].filter((t) => ['Song 7', 'Song 8'].includes(t.title) && !t.liked).map(like))");
+  await page.until('the service worker', 'navigator.serviceWorker.controller', 15000);
+  await page.eval("Offline.toggle('liked')");
+  await page.until('both songs saved', "caches.open('music-offline').then((c) => c.keys()).then((k) => k.filter((r) => /stream/.test(r.url)).length === 2)", 30000);
+  await page.go();   // so that the worker keeps the library list
+  const before = await page.eval("api('/api/history').then((j) => j.plays.length)");
+  proxy.drop();
+  await page.go();
+  await page.eval("Q.playList([...S.tracks.values()].filter((t) => t.liked).sort((a, b) => a.track_no - b.track_no).map((t) => t.id), 0, 'Liked Songs', '#/liked')");
+  await playing(page, 'Song 7');
+  await playing(page, 'Song 8', 3);
+  assert.ok(await page.eval("store.get('plays', []).length >= 1"), 'the play waits here');
+  await sleep(4000);
+  proxy.restore();
+  await page.eval("dispatchEvent(new Event('online'))");
+  await page.until('the server has both', `api('/api/history').then((j) => j.plays.length === ${before} + 2)`);
+  const plays = await page.eval("api('/api/history').then((j) => j.plays.slice(0, 2).map((p) => [p.title, p.outcome, p.listened > 4]))");
+  assert.deepEqual(plays, [['Song 8', 'finished', true], ['Song 7', 'finished', true]]);
+  assert.deepEqual(await page.eval("store.get('plays', [])"), []);
+});
+
+run('the queue moves to another device by the button only', async ({ open }) => {
+  const desk = await open();
+  await desk.eval(PLAY);
+  await playing(desk, 'Song 1');
+  await desk.eval('P.time = 40');
+  await desk.until('the desk holds the queue', 'Shared.holder.held');
+  await sleep(1500);
+  const phone = await open({ size: { width: 390, height: 844, mobile: true } });
+  await phone.until('the offer', "!$('elsewhere').hidden && /Song 1/.test($('elsewhere').textContent) && /Playing on/.test($('elsewhere').textContent)");
+  if (process.env.SHOTS) await phone.shot(path.join(process.env.SHOTS, 'phone-offer.png'));
+  // something of its own started on the phone leaves the desk alone
+  await phone.eval("Q.playList([S.order.find((id) => T(id).title === 'Song 5')], 0, 'x', '#/library')");
+  await playing(phone, 'Song 5', 2);
+  assert.equal(await phone.eval('Shared.holder.held'), false);
+  await sleep(11000);
+  assert.deepEqual([(await now(desk)).title, (await now(desk)).moving], ['Song 1', true]);
+  await phone.eval('P.pause()');
+  await phone.until('the offer again', "!$('elsewhere').hidden");
+  await phone.eval("$('take-over').click()");
+  await phone.until('it goes on there', "T(Q.current).title === 'Song 1' && !audio.paused && audio.currentTime > 50 && Q.ctx.length === 8");
+  await desk.until('the desk stops', '!Q.playing && audio.paused', 15000);
+  await sleep(11000);
+  assert.deepEqual([(await now(desk)).moving, (await now(phone)).moving], [false, true], 'and stays so');
+  // and back
+  await desk.until('the desk offers it', "Shared.look().then(() => !$('elsewhere').hidden)");
+  await desk.eval("$('take-over').click()");
+  await playing(desk, 'Song 1', 55);
+  await phone.until('the phone stops', '!Q.playing && audio.paused', 15000);
+  // paused, it is free: pressing play on the phone is enough
+  await desk.eval('P.pause()');
+  await sleep(1500);
+  await phone.eval('Q.toggle()');
+  await phone.until('the phone holds it', 'Q.playing && Shared.holder.held');
+  await sleep(1000);
+  assert.equal((await now(desk)).moving, false);
+});
+
+// Four days of listening, sent as a device would that was offline: songs 1 to 6 through, song 2 skipped once.
+const SEED = `api('/api/plays', { body: { device_id: 'seeded-device', device: 'Phone', plays: [0, 1, 2, 3].flatMap((d) => [1, 2, 3, 4, 5, 6].map((n) => ({
+  id: 'seed-play-' + d + '-' + n, track_id: S.order.find((id) => T(id).title === 'Song ' + n), age: d * 86400 + (7 - n) * 130 + 60,
+  listened: d === 0 && n === 2 ? 12 : 118, outcome: d === 0 && n === 2 ? 'skipped' : 'finished' }))) } }).then(() => loadState())`;
+
+run('mixes and the history show what was played, and why', async ({ open }) => {
+  const page = await open();
+  await page.eval(SEED);
+  await page.eval('Mixes.at = 0; rerender()');
+  await page.until('the mixes', "[...document.querySelectorAll('.card b')].some((b) => b.textContent === 'On repeat')");
+  await page.eval("location.hash = '#/mix/repeat'");
+  await page.until('why each song is there', "/Heard 4 times in the last 30 days/.test($('view').textContent) && /Heard 3 times/.test($('view').textContent)");
+  if (process.env.SHOTS) { await sleep(300); await page.shot(path.join(process.env.SHOTS, 'mix.png')); }
+  await page.eval("location.hash = '#/history'");
+  await page.until('the history', "/Most played/.test($('view').textContent) && /skipped after 0:12/.test($('view').textContent) && document.querySelectorAll('.day').length >= 4");
+  if (process.env.SHOTS) { await sleep(300); await page.shot(path.join(process.env.SHOTS, 'history.png')); }
+});
+
+run('nothing sticks out on a phone', async ({ open }) => {
+  const page = await open({ size: { width: 390, height: 844, mobile: true } });
+  await page.eval(SEED);
+  await page.eval(PLAY);
+  await playing(page, 'Song 1');
+  for (const hash of ['#/home', '#/history', '#/mix/repeat', '#/library', '#/album/x']) {
+    await page.eval(`location.hash = '${hash}'`);
+    await sleep(1200);
+    if (process.env.SHOTS) await page.shot(path.join(process.env.SHOTS, `phone-${hash.slice(2).replace(/\W/g, '-')}.png`));
+    assert.deepEqual(await page.eval("[document.documentElement.scrollWidth, $('main').scrollWidth - $('main').clientWidth]"), [390, 0], hash);
+  }
+  await page.eval("$('np').firstElementChild.click()");
+  await page.until('the full player', "!$('full').hidden");
+  await page.eval("$('full-close').click()");
+  await page.until('closed again', "$('full').hidden");
+});
+
+run('a TV remote reaches everything', async ({ open, proxy }) => {
+  const page = await open({ size: { width: 1920, height: 1080 }, userAgent: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0 TV Safari/537.36' });
+  const at = () => page.eval("(() => { const a = document.activeElement; return { cls: a.className, id: a.id, text: a.textContent.slice(0, 40), inView: $('view').contains(a) }; })()");
+  await page.eval(SEED);
+  assert.ok((await at()).inView, 'the first focus is in the page, not the sidebar');
+  if (process.env.SHOTS) await page.shot(path.join(process.env.SHOTS, 'tv-home.png'));
+  await page.eval("location.hash = '#/library'");
+  await sleep(500);
+  await page.eval(`location.hash = '#/album/' + encodeURIComponent(albumKey(T(S.order[0])))`);
+  await sleep(800);
+  assert.match((await at()).cls, /play-big/, 'an album opens on its play button');
+  for (let i = 0; i < 3; i++) { await page.key('ArrowDown'); await sleep(150); }
+  const row = await at();
+  assert.match(row.cls, /^tr/, `down reaches the songs (${JSON.stringify(row)})`);
+  await page.key('Enter', 'Enter', 13);
+  await page.until('OK plays it', `Q.playing && document.activeElement.textContent.includes(T(Q.current).title)`);
+  assert.match((await at()).cls, /^tr .*playing/, 'the focus is still on that row');
+  await page.key('ArrowRight'); await page.key('ArrowRight');
+  assert.match((await at()).cls, /more/, 'right reaches its buttons');
+  await page.key('Enter', 'Enter', 13);
+  await page.until('its menu', "document.activeElement.closest('.menu')");
+  if (process.env.SHOTS) await page.shot(path.join(process.env.SHOTS, 'tv-album.png'));
+  await page.key('Backspace', 'Backspace', 8);
+  await page.until('Back closes the menu', "!document.querySelector('.menu')");
+  assert.match((await at()).cls, /more/, 'and returns to the button');
+  await page.key('ArrowDown');
+  assert.match((await at()).cls, /^tr/, 'down goes to the next row');
+  const t = await page.eval('P.time');
+  await page.key('MediaFastForward', '', 417);
+  await page.until('fast forward', `P.time > ${t} + 9`);
+  await page.key('MediaPlayPause', '', 10252);
+  await page.until('pause', '!Q.playing');
+  await page.eval("$('np').firstElementChild.focus()");
+  await page.key('Enter', 'Enter', 13);
+  await page.until('the full player', "!$('full').hidden && document.activeElement.id === 'full-pp'");
+  if (process.env.SHOTS) { await sleep(300); await page.shot(path.join(process.env.SHOTS, 'tv-full.png')); }
+  await page.key('Backspace', 'Backspace', 8);
+  await page.until('Back closes it', "$('full').hidden");
+  assert.ok(await page.eval("location.hash.startsWith('#/album/')"), 'and stays on the album');
+  await page.key('Backspace', 'Backspace', 8);
+  await page.until('Back again leaves the album', "location.hash === '#/library'");
+});
+
 let server, proxy, browser, failed = 0;
 try {
   server = await startServer(repo);

@@ -177,6 +177,7 @@ select.field { border-radius: 8px; padding: 7px 10px; width: auto; }
 .tr .title-text { display: block; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 .tr .sub { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: .88em; white-space: nowrap; overflow: hidden; }
 .tr .sub span { overflow: hidden; text-overflow: ellipsis; }
+.tr .sub .why { display: none; }
 .tr .sub a:hover, .tr .alb a:hover { color: var(--text); text-decoration: underline; }
 .explicit { display: inline-grid; place-items: center; background: var(--text-2); color: var(--bg); font-size: .66em; font-weight: 700; width: 15px; height: 15px; border-radius: 2px; flex-shrink: 0; }
 .tr .alb, .tr .when { color: var(--muted); font-size: .9em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -352,6 +353,81 @@ dialog::backdrop { background: rgba(0, 0, 0, .7); }
 .offline-btn.on svg { color: var(--ok); }
 .hint.err { color: var(--bad); }
 
+/* another device's queue, offered above the player */
+.elsewhere {
+  position: fixed; right: 16px; bottom: calc(var(--player) + var(--tabbar) + 12px); z-index: 15; display: flex; align-items: center; gap: 10px;
+  max-width: min(420px, calc(100vw - 16px)); background: var(--panel-2); border: 1px solid var(--line-2); border-radius: var(--radius); padding: 8px 8px 8px 14px;
+}
+.elsewhere[hidden] { display: none; }
+.elsewhere > div { min-width: 0; flex: 1; }
+.elsewhere b, .elsewhere small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.elsewhere b { font-weight: 500; }
+.elsewhere small { color: var(--muted); font-size: .86em; }
+.elsewhere .btn { padding: 6px 14px; }
+@media (max-width: 760px) { .elsewhere { left: 8px; right: 8px; max-width: none; } body.idle .elsewhere { bottom: calc(var(--tabbar) + 8px); } }
+
+/* listening history */
+.tracks.heard-list .tr { grid-template-columns: 48px minmax(0, 3fr) minmax(0, 2fr); }
+.heard { color: var(--muted); font-size: .9em; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.day { color: var(--text-2); font-size: .95em; margin-bottom: -14px; }
+.bars { display: grid; gap: 6px; max-width: 720px; }
+.bars a { display: grid; grid-template-columns: minmax(0, 180px) minmax(0, 1fr) 80px; gap: 12px; align-items: center; }
+.bars a:hover span { text-decoration: underline; }
+.bars span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bars i { height: 8px; width: var(--w); background: var(--accent); border-radius: 2px; }
+.bars small { color: var(--muted); text-align: right; }
+
+.fixed-volume #volume, .fixed-volume #mute { display: none; }
+
+/* ---------------------------------------------------------------- TV ---- */
+/* Seen from a sofa: bigger text and targets, no volume (the remote has it), every row's buttons in sight. */
+html.tv { --side: 320px; --player: 120px; }
+html.tv body { font-size: 20px; }
+html.tv #volume, html.tv #mute { display: none; }
+html.tv .icon-btn { width: 48px; height: 48px; }
+html.tv .icon-btn svg, html.tv .ctl-row .icon-btn svg { width: 26px; height: 26px; }
+html.tv .pp { width: 60px; height: 60px; }
+html.tv .play-big { width: 72px; height: 72px; }
+html.tv .play-big svg { width: 32px; height: 32px; }
+html.tv .cards { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+html.tv .tiles { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+html.tv .tile { grid-template-columns: 76px minmax(0, 1fr); }
+html.tv .card:focus, html.tv .tile:focus, html.tv .tr:focus, html.tv .tr:focus-within, html.tv .qi:focus, html.tv .qi:focus-within { background: var(--hover); }
+html.tv .card-play { display: none; }
+html.tv .tr { min-height: 76px; grid-template-columns: 48px minmax(0, 4fr) minmax(0, 3fr) 150px 80px 110px; }
+html.tv .tr.head { min-height: 44px; }
+html.tv .tr .t { grid-template-columns: 58px minmax(0, 1fr); }
+html.tv .tr .t.nocover { grid-template-columns: minmax(0, 1fr); }
+html.tv .tr .t .cover { width: 58px; }
+html.tv .tr .acts .icon-btn { width: 48px; height: 48px; opacity: 1; }
+html.tv .tracks.remote .tr { grid-template-columns: 48px minmax(0, 4fr) minmax(0, 3fr) 80px 200px; }
+html.tv .tracks.compact .tr { grid-template-columns: 48px minmax(0, 1fr) 80px 110px; }
+html.tv .tracks.heard-list .tr { grid-template-columns: 90px minmax(0, 3fr) minmax(0, 2fr); }
+html.tv .queue { width: 460px; }
+html.tv .qi { grid-template-columns: 58px minmax(0, 1fr) auto; }
+html.tv .qi .cover { width: 58px; }
+html.tv .qi .icon-btn { opacity: 1; width: 44px; height: 44px; }
+html.tv .playlist-links a { grid-template-columns: 54px minmax(0, 1fr); }
+html.tv .np { grid-template-columns: 88px minmax(0, 1fr) auto; }
+html.tv .np .cover { width: 88px; }
+html.tv .seek { grid-template-columns: 64px minmax(0, 1fr) 64px; max-width: 800px; }
+html.tv .range::-webkit-slider-runnable-track { height: 6px; }
+html.tv .range::-webkit-slider-thumb { width: 18px; height: 18px; margin-top: -6px; }
+html.tv .menu { min-width: 380px; }
+html.tv .menu button { padding: 14px 18px; }
+html.tv .menu button svg { width: 24px; height: 24px; }
+html.tv .menu button:focus { background: var(--hover); }
+html.tv dialog { width: 640px; }
+html.tv .bars { max-width: 1100px; }
+html.tv .bars a { grid-template-columns: minmax(0, 300px) minmax(0, 1fr) 120px; }
+html.tv .full { padding: 48px 160px; }
+html.tv .full-art .cover { width: 52vh; }
+html.tv .full .ctl-row { justify-content: center; gap: 48px; }
+html.tv .full .ctl-row .icon-btn { width: 72px; height: 72px; }
+html.tv .full .ctl-row .icon-btn svg { width: 34px; height: 34px; }
+html.tv .full .pp { width: 92px; height: 92px; }
+html.tv .full .pp svg { width: 40px; height: 40px; }
+
 /* rescan */
 .scan-errors { display: grid; gap: 4px; }
 .scan-errors code { font-family: var(--mono); font-size: .82em; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -397,6 +473,10 @@ dialog::backdrop { background: rgba(0, 0, 0, .7); }
   .tr .n, .tr .alb, .tr .when, .tr .d, .tr.head { display: none; }
   .tr .acts .like:not(.liked) { display: none; }
   .tr .acts .more { opacity: 1; }
+  .tr .sub .why { display: inline; }
+  .tracks.heard-list .tr { grid-template-columns: minmax(0, 1fr) auto; }
+  .heard { white-space: normal; max-width: 38vw; }
+  .bars a { grid-template-columns: minmax(0, 110px) minmax(0, 1fr) 70px; }
   .tr .t { grid-template-columns: 48px minmax(0, 1fr); }
   .tr .t .cover { width: 48px; }
   .player {
@@ -422,7 +502,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .7); }
   .tabbar .badge { position: absolute; top: 4px; left: calc(50% + 6px); margin: 0; }
   .queue { left: 0; right: 0; top: 0; bottom: 0; width: auto; border-radius: 0; z-index: 40; }
 }
-@media (min-width: 761px) { .mini-progress, .full { display: none !important; } }
+@media (min-width: 761px) { .mini-progress, html:not(.tv) .full { display: none !important; } }
 
 /* YouTube's embedded player: plays songs not downloaded yet, never seen */
 .yt-frame { position: fixed; right: 0; bottom: 0; width: 200px; height: 200px; border: 0; opacity: 0; pointer-events: none; z-index: -1; }

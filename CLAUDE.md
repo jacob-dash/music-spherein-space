@@ -11,6 +11,10 @@ machine (ports, paths, secrets, cluster) are in the owner's private notes (SPHER
 - `cargo test --target-dir target/agent-check` runs the unit tests; the PostgreSQL tests skip without
   `MUSIC_TEST_DATABASE_URL`. That URL must select the `music_test` schema (the tests empty every table they see):
   never point it at the live schema.
+- `web/core.js` holds the player's rules without DOM, network or clock: change queue, recovery, listening or takeover
+  behaviour there, with a test in `tests/web/core.test.mjs` (`node --test tests/web/core.test.mjs`). `tests/browser/run.mjs`
+  runs the page in headless Chromium against a real server on the scratch database (one browser at a time).
+- `web/tv.js` is a generated copy: change it in the auth repo's `clients/` and run `npm run clients:sync` there.
 - The `legacy` feature (SQLite importer) is only for the Windows rollback build.
 - `.githooks/pre-push` runs clippy and the unit tests (`SPHERE_CHECKS=off` skips it).
 
@@ -29,8 +33,9 @@ machine (ports, paths, secrets, cluster) are in the owner's private notes (SPHER
 - Never treat a loopback Host as the owner by itself: loopback writes need `X-Music-Token` (the local token file,
   owner-only), and a loopback Host from a non-loopback peer is nobody. Only v2 assertions are trusted.
 - Guests only play and like: no plays, last-played or owner likes in their answers; their likes go to
-  `guest_likes`; `/api/jobs` and new conversions are refused to them. API keys (amr "api") are read-only.
+  `guest_likes`; `/api/jobs`, history, look back, mixes, the shared queue and new conversions are refused to them. API keys (amr "api") are read-only.
 - Tools (yt-dlp, ffmpeg) run with a cleared environment (`TOOL_ENV` allowlist): never pass the server's secrets on.
+- Never move the shared queue or stop a device except by "Continue here" (`src/listening.rs` has the rules).
 - Never put local paths in error text shown to callers (they are scrubbed on purpose).
 - Never run deploy, apply, install or restart scripts, or a server binary against live ports or data, while working
   on a change.

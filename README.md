@@ -73,6 +73,16 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
 - Queue, shuffle, repeat, liked songs, play counts, albums and artists.
 - Near-gapless playback: once a song is well under way, the next one loads into a second audio element,
   and the two swap when it starts.
+- **A lost connection doesn't lose the song**: the player waits, keeps its place and carries on when the server answers
+  again. Only a song that is really gone is passed over, and after four of those in a row it stops.
+- **One queue, many devices**: the queue of the device that plays is kept on the server. Any other device offers it with
+  **Continue here**, which moves it there, at the same place in the song, and stops the first one. Nothing else moves it.
+- **Listening history** (the clock button in Your Library): what was played, when, on which device, how long, and whether
+  it was skipped, with totals, most played songs and artists over a week, a month, a year or everything. Plays made
+  offline arrive later.
+- **Mixes** from that history (Home): On repeat, Rediscover and With an artist. They follow a few plain rules
+  ([`src/mixes.rs`](src/mixes.rs)), and every song says why it is there.
+- **TV layout**: TV browsers get larger rows and a full screen player that a remote can use (`?tv=1` tries it anywhere).
 - **Lyrics** from [LRCLIB](https://lrclib.net): time-synced lines follow the song (click one to jump
   there); plain text when only that exists. The server fetches and caches them, so the page talks to
   no one else.
@@ -81,7 +91,8 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
 - Playlists: drag to reorder, drag songs onto a playlist in the sidebar, or turn an imported
   album or playlist into a new playlist.
 - Lock-screen and media-key controls (Media Session API).
-- Loudness levelling towards -14 LUFS (only ever turns loud tracks down).
+- Loudness levelling towards -14 LUFS (only ever turns loud tracks down). Not on iPhones and iPads: browsers there
+  ignore the page's volume, so the slider is hidden too.
 - Keyboard: <kbd>Space</kbd> play/pause, <kbd>Shift</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> seek 10 s,
   <kbd>Ctrl</kbd> or <kbd>Alt</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> previous/next, <kbd>/</kbd> search,
   <kbd>L</kbd> lyrics, <kbd>Esc</kbd> close menus and the full player.
@@ -275,7 +286,14 @@ Answers are JSON; errors are `{"error": "..."}`.
 | GET | `/api/state[?since=]` | signed in | All tracks, playlists, active job count, library size, current user, and `rev`. With `since` (an earlier `rev`): only tracks added or changed after it and the ids of tracks deleted after it (`partial: true`; guests always get everything). |
 | PATCH | `/api/tracks/{id}` | owner; guests only `liked` | Like, or edit tags (`title`, `artist`, `album`, `album_artist`, `track_no`, `year`). |
 | DELETE | `/api/tracks/{id}` | owner | Delete a track, its file, cached copy and an unused cover. |
-| POST | `/api/tracks/{id}/play` | signed in | Count a play (ignored for guests). |
+| POST | `/api/tracks/{id}/play` | signed in | Count a play (ignored for guests). Only pages from before `/api/plays` use it. |
+| POST | `/api/plays` | owner | Store up to 200 plays: `device_id`, `device`, `plays: [{id, track_id, age, listened, outcome}]` (`age`: seconds since it started; `outcome`: `finished`, `skipped`, `stopped`). Sending one again updates it; it counts once, past 30 s or half the song. |
+| GET | `/api/history?before=&before_id=` | owner | Plays, newest first, 100 at a time. |
+| GET | `/api/lookback?days=` | owner | Totals, top songs and top artists of the last `days` days (0: everything). |
+| GET | `/api/mixes` | owner | The mixes, each song with `why`. |
+| GET | `/api/session` | owner | Which device holds the shared queue, and what it plays. |
+| PUT | `/api/session` | owner | The holder's save (`device`, `name`, `epoch`, `queue`, `title`, `artist`, `pos`, `playing`), or a claim while nobody plays. Answers `held` and `need_queue`. |
+| POST | `/api/session/take` | owner | Continue here: hands the queue to `device` and returns it. |
 | GET | `/api/search?q=&type=albums` | signed in | Search YouTube Music songs (default) or albums. |
 | GET | `/api/album/{browseId}` | signed in | A YouTube Music album with its tracks. |
 | POST | `/api/download` | owner | Queue one song (`video_id` plus names) or a link (`url`). Optional `playlist_id`, `new_playlist`, `now` (play-before-download: jumps the queue). |
@@ -314,7 +332,7 @@ get 403 on every write.
 | Caller | How it is recognised | What it may do |
 | --- | --- | --- |
 | **Owner** | `Host` is the public name, a valid v2 `X-Sphere-Auth` assertion that names that host, and its `sub` is an allowed owner id | Everything |
-| **Guest link** | Same, with `"guest"` in the assertion's `amr` (guest links carry the owner's `sub`) | Browse, play and like songs, lyrics and radio. Likes go to a separate guest set; plays are not counted; the owner's play counts, last-played times and likes are hidden. Searches, album pages, radios and lyrics share a budget of 30 per minute. No downloads, job list, uploads, tag edits, playlist changes, rescans or duplicates, and no AAC conversions. |
+| **Guest link** | Same, with `"guest"` in the assertion's `amr` (guest links carry the owner's `sub`) | Browse, play and like songs, lyrics and radio. Likes go to a separate guest set; plays are not counted; the owner's play counts, last-played times and likes are hidden. Searches, album pages, radios and lyrics share a budget of 30 per minute. No downloads, job list, listening history, mixes, shared queue, uploads, tag edits, playlist changes, rescans or duplicates, and no AAC conversions. |
 | **API key** | `"api"` in `amr` (keys made at the gateway's API host) | Read only |
 | **This machine** | `Host` is `127.0.0.1` or `localhost`, the connection comes from a loopback address, and no forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-*`, `Via`) is present | Read. Writes also need the `X-Music-Token` header with the local token. |
 
@@ -371,11 +389,23 @@ The end-to-end test (rescan, `/api/state?since`, duplicates, through the real ro
 lock) also needs `ffmpeg` and `ffprobe` on `PATH`. Two tests ask the real YouTube Music and LRCLIB and
 are skipped unless asked for: `cargo test -- --ignored live_` (run them when radios or lyrics come back empty).
 
+The player's rules (queue, lost connections, what counts as heard, which device holds the queue) are in
+[`web/core.js`](web/core.js), which touches no page and no network, and are tested in plain Node (22 or newer):
+
+```sh
+node --test tests/web/core.test.mjs
+```
+
+[`tests/browser/run.mjs`](tests/browser/run.mjs) plays through the real page in headless Chromium against the real
+server on the test database: a cut connection, offline songs, a takeover, a phone and a TV. It needs
+`MUSIC_TEST_DATABASE_URL`, `ffmpeg` and a Chromium (`MUSIC_BROWSER`, or the one Playwright installed on Windows). Words
+after it pick runs by name; `SHOTS=<folder>` keeps screenshots.
+
 JSON answers and the page's own files are gzip-compressed when the browser accepts it; streams and covers
 never are (ranges, and they are compressed already).
 
 The web player is plain HTML, CSS and JavaScript in [`web/`](web), embedded into the binary at
-build time. `index.html` links `app.js` and `style.css` as `?v=<hash>` with a one-year immutable
+build time. `index.html` links its scripts and styles as `?v=<hash>` with a one-year immutable
 cache, so a rebuild is all a change needs.
 
 Contributions are welcome as issues or pull requests.
@@ -446,6 +476,8 @@ PostgreSQL rows that are not in the SQLite file; `--rename` renames `music.db` t
 │   ├── main.rs           server, routes, access guard, streaming, uploads, timeouts
 │   ├── db.rs             PostgreSQL pool, migrations, queries, leader lock
 │   ├── download.rs       job workers: yt-dlp, ffmpeg remux, covers, loudness, file naming
+│   ├── listening.rs      play events, look back, the queue shared between devices
+│   ├── mixes.rs          mixes from the listening history, by plain rules
 │   ├── ytm.rs            YouTube Music search, album pages and radios (its web API)
 │   ├── scan.rs           library folder rescan
 │   ├── dupes.rs          duplicate finder
@@ -457,7 +489,11 @@ PostgreSQL rows that are not in the SQLite file; `--rename` renames `music.db` t
 │   ├── sphere_auth.rs    gateway assertion verifier (generated, do not edit here)
 │   ├── sphere_kit.rs     shared helper (generated; not compiled into this binary)
 │   └── legacy.rs         SQLite importer (feature `legacy`)
-└── web/                  the player: index.html, app.js, style.css, sw.js (offline), manifest, icons
+├── tests/
+│   ├── web/              unit tests of web/core.js (node --test)
+│   └── browser/          the player in a real browser against the real server
+└── web/                  the player: index.html, app.js (the page), core.js (its rules), style.css, sw.js (offline),
+                          tv.js (generated, do not edit here), manifest, icons
 ```
 
 ## Troubleshooting

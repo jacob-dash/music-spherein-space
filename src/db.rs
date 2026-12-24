@@ -5,6 +5,8 @@
 // Connection: DATABASE_URL (postgresql://...?sslmode=verify-full&sslrootcert=<CA file>). TLS is
 // rustls with that CA only. Schema: numbered migrations below, applied at start under an advisory
 // lock and recorded in schema_migrations. Times are integer seconds, as the app always stored them.
+use crate::listening::Playback;
+use crate::mixes::{Heard, Song};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -76,7 +78,37 @@ const MIGRATIONS: &[(i32, &str)] = &[(
     CREATE TABLE lyrics(
         key TEXT PRIMARY KEY, found BOOLEAN NOT NULL, synced TEXT, plain TEXT,
         instrumental BOOLEAN NOT NULL DEFAULT false, fetched_at BIGINT NOT NULL);",
+), (
+    3,
+    // plays: one row per listen, named by the page that made it, so sending it again changes nothing. It keeps the
+    // song's names, for a look back at songs deleted since. `counted`: it is in tracks.plays.
+    // playback: the one queue that moves between devices (listening.rs); always exactly one row.
+    "CREATE TABLE plays(
+        id TEXT PRIMARY KEY, track_id BIGINT REFERENCES tracks(id) ON DELETE SET NULL,
+        title TEXT NOT NULL, artist TEXT NOT NULL, duration DOUBLE PRECISION NOT NULL,
+        started_at BIGINT NOT NULL, listened DOUBLE PRECISION NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('finished','skipped','stopped')),
+        device_id TEXT NOT NULL, device TEXT NOT NULL, counted BOOLEAN NOT NULL DEFAULT false);
+    CREATE INDEX plays_started ON plays(started_at, id);
+    CREATE INDEX plays_track ON plays(track_id);
+    CREATE TABLE playback(
+        one BOOLEAN PRIMARY KEY DEFAULT true CHECK (one),
+        device TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', taken_from TEXT[] NOT NULL DEFAULT '{}', epoch BIGINT NOT NULL DEFAULT 0,
+        queue JSONB, title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT '',
+        pos DOUBLE PRECISION NOT NULL DEFAULT 0, playing BOOLEAN NOT NULL DEFAULT false, updated_at BIGINT NOT NULL DEFAULT 0);
+    INSERT INTO playback DEFAULT VALUES;",
 )];
+
+/// One listen, as record_plays stores it.
+pub struct Play {
+    pub id: String,
+    pub track_id: i64,
+    pub started_at: i64,
+    /// seconds really heard (jumps don't count)
+    pub listened: f64,
+    /// finished, skipped (another song was chosen) or stopped (page closed, or moved to another device)
+    pub outcome: String,
+}
 
 /// Changes a page may have missed: a write that took its number just before another one but
 /// committed after it. `since` reaches back this far, so such a row is sent again, never lost.
@@ -314,6 +346,14 @@ fn track_row(lib: &Path, r: &Row) -> Track {
     }
 }
 
+const PLAYBACK_COLS: &str = "device, name, taken_from, epoch, queue, title, artist, pos, playing, updated_at";
+fn playback_row(r: &Row) -> Playback {
+    Playback {
+        device: r.get(0), name: r.get(1), taken_from: r.get(2), epoch: r.get(3), queue: r.get(4), title: r.get(5), artist: r.get(6), pos: r.get(7),
+        playing: r.get(8), updated_at: r.get(9),
+    }
+}
+
 fn job_json(r: &Row) -> Value {
     json!({"id": r.get::<_, i64>(0), "meta": r.get::<_, Value>(1), "status": r.get::<_, String>(2), "progress": r.get::<_, f64>(3),
         "error": r.get::<_, Option<String>>(4), "track_id": r.get::<_, Option<i64>>(5), "created_at": r.get::<_, i64>(6),
@@ -497,7 +537,7 @@ impl Db {
         Ok(())
     }
 
-    /// Folds duplicates into `keep`: their playlist entries point at it, their plays add up, the
+    /// Folds duplicates into `keep`: their playlist entries and play history point at it, their plays add up, the
     /// earliest like counts (the owner's and the guests'), then they are deleted. Returns the deleted
     /// tracks (absolute paths) so their files can go too. Ids that don't exist are ignored.
     pub async fn merge_tracks(&self, keep: i64, remove: &[i64]) -> Res<Vec<Track>> {
@@ -508,6 +548,7 @@ impl Db {
             return Ok(Vec::new());
         }
         tx.execute("UPDATE playlist_tracks SET track_id=$1 WHERE track_id = ANY($2)", &[&keep, &remove]).await?;
+        tx.execute("UPDATE plays SET track_id=$1 WHERE track_id = ANY($2)", &[&keep, &remove]).await?;
         tx.execute(
             "INSERT INTO guest_likes(track_id, liked_at) SELECT $1, MIN(liked_at) FROM guest_likes WHERE track_id = ANY($2)
              HAVING COUNT(*) > 0 ON CONFLICT (track_id) DO UPDATE SET liked_at = LEAST(guest_likes.liked_at, EXCLUDED.liked_at)",
@@ -607,6 +648,170 @@ impl Db {
         let c = self.c().await?;
         c.execute("UPDATE tracks SET plays=plays+1, last_played=$2 WHERE id=$1", &[&id, &now()]).await?;
         Ok(())
+    }
+
+    // --------------------------------------------------------- listening ----
+    /// Stores plays, or brings ones already stored up to date. A play counts (tracks.plays, last_played) once, when
+    /// more than 30 s or half of the song was heard. Returns how many were stored or changed.
+    pub async fn record_plays(&self, device_id: &str, device: &str, plays: &[Play]) -> Res<u64> {
+        let mut c = self.c().await?;
+        let tx = c.transaction().await?;
+        let mut n = 0;
+        for p in plays {
+            n += tx
+                .execute(
+                    "INSERT INTO plays(id, track_id, title, artist, duration, started_at, listened, outcome, device_id, device)
+                     SELECT $1, t.id, t.title, t.artist, t.duration, $3, $4, $5, $6, $7 FROM tracks t WHERE t.id=$2
+                     ON CONFLICT (id) DO UPDATE SET listened = EXCLUDED.listened, outcome = EXCLUDED.outcome
+                     WHERE plays.listened < EXCLUDED.listened OR (plays.listened = EXCLUDED.listened AND plays.outcome = 'stopped')",
+                    &[&p.id, &p.track_id, &p.started_at, &p.listened, &p.outcome, &device_id, &device],
+                )
+                .await?;
+            let counts = tx
+                .query_opt(
+                    "UPDATE plays SET counted = true WHERE id=$1 AND NOT counted AND track_id IS NOT NULL AND (listened > 30 OR listened > duration/2)
+                     RETURNING track_id, LEAST(started_at + listened::bigint, $2)",
+                    &[&p.id, &now()],
+                )
+                .await?;
+            if let Some(r) = counts {
+                let (track, at): (i64, i64) = (r.get(0), r.get(1));
+                tx.execute("UPDATE tracks SET plays = plays+1, last_played = GREATEST(last_played, $2) WHERE id=$1", &[&track, &at]).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// Plays older than (before, before_id), newest first, under the song's present names.
+    pub async fn history(&self, before: i64, before_id: &str, limit: i64) -> Res<Vec<Value>> {
+        let c = self.c().await?;
+        let rows = c
+            .query(
+                "SELECT p.id, p.track_id, COALESCE(t.title, p.title), COALESCE(t.artist, p.artist), p.duration, p.started_at, p.listened, p.outcome, p.device
+                 FROM plays p LEFT JOIN tracks t ON t.id=p.track_id WHERE (p.started_at, p.id) < ($1, $2) ORDER BY p.started_at DESC, p.id DESC LIMIT $3",
+                &[&before, &before_id, &limit],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                json!({"id": r.get::<_, String>(0), "track_id": r.get::<_, Option<i64>>(1), "title": r.get::<_, String>(2), "artist": r.get::<_, String>(3),
+                    "duration": r.get::<_, f64>(4), "started_at": r.get::<_, i64>(5), "listened": r.get::<_, f64>(6), "outcome": r.get::<_, String>(7),
+                    "device": r.get::<_, String>(8)})
+            })
+            .collect())
+    }
+
+    /// Totals, top songs and top artists of the plays since `from`. A song deleted since is told apart by its names.
+    pub async fn look_back(&self, from: i64) -> Res<Value> {
+        let c = self.c().await?;
+        let t = c
+            .query_one(
+                "SELECT COUNT(*) FILTER (WHERE counted), COALESCE(SUM(listened),0)::float8,
+                    COUNT(DISTINCT COALESCE(track_id::text, artist || chr(1) || title)) FILTER (WHERE counted),
+                    COUNT(*) FILTER (WHERE outcome='skipped'), (SELECT MIN(started_at) FROM plays)
+                 FROM plays WHERE started_at >= $1",
+                &[&from],
+            )
+            .await?;
+        let songs = c
+            .query(
+                "SELECT p.track_id, MAX(COALESCE(t.title, p.title)), MAX(COALESCE(t.artist, p.artist)), COUNT(*), SUM(p.listened)::float8
+                 FROM plays p LEFT JOIN tracks t ON t.id=p.track_id WHERE p.counted AND p.started_at >= $1
+                 GROUP BY p.track_id, CASE WHEN p.track_id IS NULL THEN p.artist || chr(1) || p.title END ORDER BY 4 DESC, 5 DESC, 2 LIMIT 20",
+                &[&from],
+            )
+            .await?;
+        let artists = c
+            .query(
+                "SELECT a, COUNT(*), SUM(p.listened)::float8 FROM plays p LEFT JOIN tracks t ON t.id=p.track_id
+                 CROSS JOIN LATERAL unnest(string_to_array(COALESCE(t.artist, p.artist), ', ')) a
+                 WHERE p.counted AND p.started_at >= $1 AND a <> '' GROUP BY a ORDER BY 3 DESC, 1 LIMIT 12",
+                &[&from],
+            )
+            .await?;
+        Ok(json!({"plays": t.get::<_, i64>(0), "seconds": t.get::<_, f64>(1), "songs": t.get::<_, i64>(2), "skipped": t.get::<_, i64>(3),
+            "since": t.get::<_, Option<i64>>(4),
+            "top_songs": songs.iter().map(|r| json!({"track_id": r.get::<_, Option<i64>>(0), "title": r.get::<_, String>(1), "artist": r.get::<_, String>(2),
+                "plays": r.get::<_, i64>(3), "seconds": r.get::<_, f64>(4)})).collect::<Vec<_>>(),
+            "top_artists": artists.iter().map(|r| json!({"name": r.get::<_, String>(0), "plays": r.get::<_, i64>(1), "seconds": r.get::<_, f64>(2)}))
+                .collect::<Vec<_>>()}))
+    }
+
+    /// What the mixes are made from: every song, and the plays since `from` in time order (the newest 20,000 at most).
+    pub async fn listening(&self, from: i64) -> Res<(Vec<Song>, Vec<Heard>)> {
+        let c = self.c().await?;
+        let songs = c.query("SELECT id, artist, liked, plays, last_played FROM tracks", &[]).await?;
+        let heard = c
+            .query(
+                "SELECT track_id, started_at, listened, duration, outcome='skipped' FROM plays WHERE track_id IS NOT NULL AND started_at >= $1
+                 ORDER BY started_at DESC, id DESC LIMIT 20000",
+                &[&from],
+            )
+            .await?;
+        Ok((
+            songs.iter().map(|r| Song { id: r.get(0), artist: r.get(1), liked: r.get::<_, i64>(2) != 0, plays: r.get(3), last_played: r.get(4) }).collect(),
+            heard.iter().rev().map(|r| Heard { track: r.get(0), at: r.get(1), listened: r.get(2), duration: r.get(3), skipped: r.get(4) }).collect(),
+        ))
+    }
+
+    pub async fn playback(&self) -> Res<Playback> {
+        let c = self.c().await?;
+        Ok(playback_row(&c.query_one(&format!("SELECT {PLAYBACK_COLS} FROM playback"), &[]).await?))
+    }
+
+    /// The holder's save, or a claim by a device that may have the queue (Playback::open_to). Returns whether it was
+    /// taken, whether it only lacked the queue itself, and what is stored now. The row lock puts devices in line.
+    pub async fn save_playback(&self, p: &Playback) -> Res<(bool, bool, Playback)> {
+        let mut c = self.c().await?;
+        let tx = c.transaction().await?;
+        let cur = playback_row(&tx.query_one(&format!("SELECT {PLAYBACK_COLS} FROM playback FOR UPDATE"), &[]).await?);
+        let new_holder = cur.device != p.device;
+        let taken_from = if new_holder { cur.taken_from_after(&p.device, false) } else { cur.taken_from.clone() };
+        if !cur.open_to(&p.device, p.epoch, p.updated_at) {
+            return Ok((false, false, cur));
+        }
+        if p.queue.is_none() && (new_holder || cur.queue.is_none()) {
+            return Ok((false, true, cur));
+        }
+        let r = tx
+            .query_one(
+                &format!(
+                    "UPDATE playback SET device=$1, name=$2, taken_from=$10,
+                        epoch = epoch + CASE WHEN $3 THEN 1 ELSE 0 END, queue = COALESCE($4, queue), title=$5, artist=$6, pos=$7, playing=$8,
+                        updated_at=$9 RETURNING {PLAYBACK_COLS}"
+                ),
+                &[&p.device, &p.name, &new_holder, &p.queue, &p.title, &p.artist, &p.pos, &p.playing, &p.updated_at, &taken_from],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok((true, false, playback_row(&r)))
+    }
+
+    /// "Continue here": the queue changes hands whatever its holder is doing, at the place it has reached. It counts as
+    /// playing at once, so that nobody claims it before the new holder's first save. None: there is no queue yet.
+    pub async fn take_playback(&self, device: &str, name: &str, at: i64) -> Res<Option<Playback>> {
+        let mut c = self.c().await?;
+        let tx = c.transaction().await?;
+        let cur = playback_row(&tx.query_one(&format!("SELECT {PLAYBACK_COLS} FROM playback FOR UPDATE"), &[]).await?);
+        if cur.queue.is_none() {
+            return Ok(None);
+        }
+        if cur.device == device {
+            return Ok(Some(cur));
+        }
+        let r = tx
+            .query_one(
+                &format!(
+                    "UPDATE playback SET device=$1, name=$2, taken_from=$5, epoch=epoch+1, pos=$3, playing=true, updated_at=$4
+                     RETURNING {PLAYBACK_COLS}"
+                ),
+                &[&device, &name, &cur.place(at), &at, &cur.taken_from_after(device, true)],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Some(playback_row(&r)))
     }
 
     /// Removes a track; returns it (absolute paths) so its files can go too.
@@ -985,7 +1190,8 @@ impl Db {
     #[cfg(test)]
     pub async fn wipe(&self) -> Res<()> {
         let c = self.c().await?;
-        c.batch_execute("TRUNCATE guest_likes, playlist_tracks, playlists, jobs, tracks, deleted_tracks, lyrics RESTART IDENTITY CASCADE").await?;
+        c.batch_execute("TRUNCATE guest_likes, playlist_tracks, playlists, jobs, tracks, deleted_tracks, lyrics, plays, playback RESTART IDENTITY CASCADE;
+            INSERT INTO playback DEFAULT VALUES").await?;
         Ok(())
     }
 
@@ -1253,6 +1459,103 @@ pub(crate) mod tests {
         assert!(db.path_in_use(&k.path).await.unwrap());
         assert!(db.merge_tracks(999_999, &[keep]).await.unwrap().is_empty(), "keeping a track that isn't there deletes nothing");
         assert!(db.track(keep).await.unwrap().is_some());
+    }
+
+    fn listen(id: &str, track: i64, started_at: i64, listened: f64, outcome: &str) -> Play {
+        Play { id: id.into(), track_id: track, started_at, listened, outcome: outcome.into() }
+    }
+
+    #[tokio::test]
+    async fn a_play_is_one_row_and_counts_once_however_often_it_is_sent() {
+        let Some((db, _held)) = test_db().await else { return };
+        let lib = db.lib().to_path_buf();
+        let a = db.insert_track(&song(&lib, "yt:a", "a")).await.unwrap().unwrap();
+        let t = now() - 1000;
+        db.record_plays("device-1", "Phone", &[listen("play-0001", a, t, 10.0, "stopped")]).await.unwrap();
+        assert_eq!(db.track(a).await.unwrap().unwrap().plays, 0, "ten seconds are not a play yet");
+        for _ in 0..2 {
+            db.record_plays("device-1", "Phone", &[listen("play-0001", a, t, 200.0, "finished")]).await.unwrap();
+        }
+        // the same length, sent before it ended, arrives after it
+        db.record_plays("device-1", "Phone", &[listen("play-0001", a, t, 200.0, "stopped")]).await.unwrap();
+        // an older copy of it arrives last, and a song that isn't there
+        let n = db.record_plays("device-1", "Phone", &[listen("play-0001", a, t, 40.0, "stopped"), listen("play-0002", 999_999, t, 200.0, "finished")])
+            .await.unwrap();
+        assert_eq!(n, 0);
+        let tr = db.track(a).await.unwrap().unwrap();
+        assert_eq!((tr.plays, tr.last_played), (1, Some(t + 200)));
+        let h = db.history(i64::MAX, "", 10).await.unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0]["outcome"].as_str(), h[0]["listened"].as_f64(), h[0]["device"].as_str()), (Some("finished"), Some(200.0), Some("Phone")));
+        // a play made offline long before arrives later: it doesn't move the last play back
+        db.record_plays("device-1", "Phone", &[listen("play-0003", a, t - 90_000, 200.0, "finished")]).await.unwrap();
+        let tr = db.track(a).await.unwrap().unwrap();
+        assert_eq!((tr.plays, tr.last_played), (2, Some(t + 200)));
+    }
+
+    #[tokio::test]
+    async fn the_look_back_counts_plays_and_keeps_songs_deleted_since() {
+        let Some((db, _held)) = test_db().await else { return };
+        let lib = db.lib().to_path_buf();
+        let a = db.insert_track(&NewTrack { artist: "X, Y".into(), ..song(&lib, "yt:a", "a") }).await.unwrap().unwrap();
+        let b = db.insert_track(&song(&lib, "yt:b", "b")).await.unwrap().unwrap();
+        let dup = db.insert_track(&song(&lib, "yt:c", "b")).await.unwrap().unwrap();
+        let t = now() - 1000;
+        db.record_plays("device-1", "Phone", &[listen("play-0001", a, t, 200.0, "finished"), listen("play-0002", a, t + 200, 200.0, "finished"),
+            listen("play-0003", b, t + 400, 5.0, "skipped"), listen("play-0004", dup, t + 410, 150.0, "skipped"),
+            listen("play-0005", a, t - 90 * 86400, 200.0, "finished")]).await.unwrap();
+        db.merge_tracks(b, &[dup]).await.unwrap();
+        db.delete_track(a).await.unwrap();
+        let l = db.look_back(t - 86400).await.unwrap();
+        assert_eq!((l["plays"].clone(), l["songs"].clone(), l["skipped"].clone(), l["seconds"].clone()), (json!(3), json!(2), json!(2), json!(555.0)));
+        assert_eq!(l["since"], json!(t - 90 * 86400));
+        assert_eq!((l["top_songs"][0]["title"].clone(), l["top_songs"][0]["track_id"].clone(), l["top_songs"][0]["plays"].clone()), (json!("a"), Value::Null, json!(2)));
+        assert_eq!(l["top_songs"][1]["track_id"], json!(b), "a merged copy's plays are the kept song's");
+        assert_eq!(l["top_artists"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect::<Vec<_>>(), ["X", "Y", "A"]);
+        assert_eq!(db.look_back(0).await.unwrap()["plays"], json!(4));
+        // page by page
+        let first = db.history(i64::MAX, "", 2).await.unwrap();
+        let last = &first[1];
+        let next = db.history(last["started_at"].as_i64().unwrap(), last["id"].as_str().unwrap(), 10).await.unwrap();
+        assert_eq!(first.iter().chain(&next).map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["play-0004", "play-0003", "play-0002", "play-0001", "play-0005"]);
+        let (songs, heard) = db.listening(0).await.unwrap();
+        assert_eq!((songs.len(), heard.iter().map(|h| h.track).collect::<Vec<_>>()), (1, vec![b, b]), "only plays of songs still here");
+    }
+
+    #[tokio::test]
+    async fn one_device_holds_the_queue_and_only_a_takeover_moves_it_while_it_plays() {
+        let Some((db, _held)) = test_db().await else { return };
+        let save = |device: &str, queue: Option<Value>, pos: f64, playing: bool, at: i64| Playback {
+            device: device.into(), name: device.into(), taken_from: Vec::new(), epoch: 1, queue, title: "t".into(), artist: "a".into(), pos, playing, updated_at: at };
+        let t = now();
+        assert!(db.take_playback("desk", "desk", t).await.unwrap().is_none(), "nothing to take yet");
+        let (held, need, _) = db.save_playback(&save("phone", None, 1.0, true, t)).await.unwrap();
+        assert_eq!((held, need), (false, true), "a first save has to bring the queue");
+        assert!(db.save_playback(&save("phone", Some(json!({"ctx": [1, 2]})), 1.0, true, t)).await.unwrap().0);
+        assert!(db.save_playback(&save("phone", None, 20.0, true, t + 10)).await.unwrap().0, "then the place alone will do");
+        // the desk starts something of its own while the phone plays: refused, the phone's queue is untouched
+        let (held, need, cur) = db.save_playback(&save("desk", Some(json!({"ctx": [9]})), 0.0, true, t + 12)).await.unwrap();
+        assert_eq!((held, need, cur.device.as_str()), (false, false, "phone"));
+        // the button: the queue and the place it has reached by now
+        let p = db.take_playback("desk", "Desk", t + 15).await.unwrap().unwrap();
+        assert_eq!((p.device.as_str(), p.taken_from.join(" "), p.queue.clone(), p.pos, p.epoch), ("desk", "phone".to_string(), Some(json!({"ctx": [1, 2]})), 25.0, 2));
+        assert!(db.save_playback(&save("desk", None, 26.0, true, t + 16)).await.unwrap().0);
+        // the phone's next save is refused and says why
+        let (held, _, cur) = db.save_playback(&save("phone", None, 30.0, true, t + 20)).await.unwrap();
+        assert_eq!((held, cur.taken_from.join(" "), cur.pos), (false, "phone".to_string(), 26.0));
+        // once the desk pauses, the phone may have it again by playing, which takes it from nobody; but not by still
+        // playing on, before it heard of the takeover (epoch 1 is all it knows)
+        db.save_playback(&save("desk", None, 40.0, false, t + 30)).await.unwrap();
+        assert!(!db.save_playback(&save("phone", Some(json!({"ctx": [5]})), 0.0, true, t + 31)).await.unwrap().0);
+        let aware = Playback { epoch: 2, ..save("phone", Some(json!({"ctx": [5]})), 0.0, true, t + 31) };
+        let (held, _, cur) = db.save_playback(&aware).await.unwrap();
+        assert_eq!((held, cur.device.as_str(), cur.taken_from.len(), cur.epoch), (true, "phone", 0, 3));
+        // it moves on twice before the phone asks: the phone is still told
+        db.take_playback("tablet", "t", t + 32).await.unwrap();
+        let p = db.take_playback("desk", "d", t + 33).await.unwrap().unwrap();
+        assert_eq!(p.taken_from, ["phone", "tablet"]);
+        assert_eq!(db.take_playback("tablet", "t", t + 34).await.unwrap().unwrap().taken_from, ["phone", "desk"]);
     }
 
     #[tokio::test]

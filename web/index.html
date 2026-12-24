@@ -10,6 +10,7 @@
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.json">
+<script src="/tv.js"></script>
 <link rel="stylesheet" href="/sphere-ui.css">
 <link rel="stylesheet" href="/style.css">
 <script src="/core.js" defer></script>
@@ -64,8 +65,8 @@
   <div class="mini-progress"><i id="mini-progress"></i></div>
 </footer>
 
-<div class="full" id="full" hidden>
-  <div class="full-head"><button class="icon-btn" id="full-close" type="button" aria-label="Close"></button><span id="full-context">Now playing</span><button class="icon-btn" id="full-more" type="button" aria-label="More"></button></div>
+<div class="full tv-modal" id="full" hidden>
+  <div class="full-head"><button class="icon-btn" id="full-close" type="button" data-tv-close aria-label="Close"></button><span id="full-context">Now playing</span><button class="icon-btn" id="full-more" type="button" aria-label="More"></button></div>
   <div class="full-art" id="full-art"></div>
   <div class="full-info">
     <div class="full-title"><div id="full-title"></div><button class="icon-btn" id="full-like" type="button" aria-label="Like"></button></div>
@@ -89,6 +90,7 @@
 </nav>
 
 <dialog id="dialog"></dialog>
+<div class="elsewhere" id="elsewhere" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="dropzone" id="dropzone" hidden>Drop audio files to add them to your library</div>
 <input type="file" id="file-input" accept="audio/*,.flac,.opus,.m4a,.wv,.ape,.mka" multiple hidden>

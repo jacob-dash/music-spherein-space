@@ -6,12 +6,22 @@
 'use strict';
 const SHELL = 'music-shell-v1';
 const MEDIA = 'music-offline';
-const SHELL_PATHS = new Set(['/', '/app.js', '/core.js', '/sphere-ui.css', '/style.css', '/manifest.json', '/icon.svg', '/icon-192.png', '/api/state']);
+const SHELL_PATHS = new Set(['/', '/app.js', '/core.js', '/tv.js', '/sphere-ui.css', '/style.css', '/manifest.json', '/icon.svg', '/icon-192.png', '/api/state']);
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil((async () => {
   for (const k of await caches.keys()) if (k !== SHELL && k !== MEDIA) await caches.delete(k);
   await self.clients.claim();
+  // The page that brought this worker was loaded past the old one, which didn't know today's files: fetch the ones it
+  // didn't keep, or the page wouldn't open offline until its next visit.
+  const cache = await caches.open(SHELL);
+  await Promise.all([...SHELL_PATHS].filter((p) => /\.(js|css)$/.test(p)).map(async (p) => {
+    try {
+      if (await cache.match(p)) return;
+      const res = await fetch(p);
+      if (res.ok && res.type === 'basic' && !res.redirected) await cache.put(p, res);
+    } catch { /* next visit */ }
+  }));
 })()));
 
 self.addEventListener('fetch', (e) => {
