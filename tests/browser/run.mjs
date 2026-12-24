@@ -172,6 +172,22 @@ run('nothing sticks out on a phone', async ({ open }) => {
   await page.until('closed again', "$('full').hidden");
 });
 
+run('a browser that ignores the volume gets levelled songs', async ({ open, proxy }) => {
+  const phone = await open({ size: { width: 390, height: 844, mobile: true },
+    script: "Object.defineProperty(HTMLMediaElement.prototype, 'volume', { get: () => 1, set() {} })" });
+  await phone.eval(PLAY);
+  await phone.until('it plays', "T(Q.current).title === 'Song 1' && !audio.paused && audio.currentTime > 1", 60000);
+  assert.match(await phone.eval('audio.currentSrc'), /\/stream\/\d+\?level=1$/);
+  assert.equal(await phone.eval("getComputedStyle($('volume')).display"), 'none');
+  await phone.eval('P.time = 60');
+  await playing(phone, 'Song 1', 61);
+  proxy.log.length = 0;
+  const desk = await open();
+  await desk.eval(PLAY);
+  await playing(desk, 'Song 1');
+  assert.match(await desk.eval('audio.currentSrc'), /\/stream\/\d+$/, 'others get the stored file');
+});
+
 run('a TV remote reaches everything', async ({ open, proxy }) => {
   const page = await open({ size: { width: 1920, height: 1080 }, userAgent: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0 TV Safari/537.36' });
   const at = () => page.eval("(() => { const a = document.activeElement; return { cls: a.className, id: a.id, text: a.textContent.slice(0, 40), inView: $('view').contains(a) }; })()");

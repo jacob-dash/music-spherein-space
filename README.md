@@ -91,8 +91,8 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
 - Playlists: drag to reorder, drag songs onto a playlist in the sidebar, or turn an imported
   album or playlist into a new playlist.
 - Lock-screen and media-key controls (Media Session API).
-- Loudness levelling towards -14 LUFS (only ever turns loud tracks down). Not on iPhones and iPads: browsers there
-  ignore the page's volume, so the slider is hidden too.
+- Loudness levelling towards -14 LUFS (only ever turns loud tracks down). iPhones and iPads ignore the
+  page's volume, so there the slider is hidden and the server sends loud songs as a quieter AAC copy, made on first play.
 - Keyboard: <kbd>Space</kbd> play/pause, <kbd>Shift</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> seek 10 s,
   <kbd>Ctrl</kbd> or <kbd>Alt</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> previous/next, <kbd>/</kbd> search,
   <kbd>L</kbd> lyrics, <kbd>Esc</kbd> close menus and the full player.
@@ -319,7 +319,7 @@ Answers are JSON; errors are `{"error": "..."}`.
 | GET | `/api/duplicates` | owner | Groups of tracks that look like the same song, best copy first. |
 | POST | `/api/duplicates/merge` | owner | Keep `keep`, fold `remove` into it (playlists, plays, likes) and delete them with their files. |
 | POST | `/api/upload` | owner | Multipart upload of audio files (bodies up to 4 GiB in all, 2 GB per file). |
-| GET | `/stream/{id}[?fmt=aac]` | signed in | The stored file with HTTP ranges; `fmt=aac` converts once for browsers without Opus/FLAC (owner only). |
+| GET | `/stream/{id}[?fmt=aac&level=1]` | signed in | The stored file with HTTP ranges. `fmt=aac` converts once for browsers without Opus/FLAC (owner only); `level=1` gives a song louder than -14 LUFS as a quieter AAC copy, for browsers that ignore the page volume (guests get the stored file). |
 | GET | `/cover/{id}` | signed in | The track's cover image. |
 
 "Owner" here means a signed-in owner session or a local request with the token; guests and API keys

@@ -181,8 +181,8 @@ async fn reread(app: &App, id: i64, path: &Path, size: u64) -> Result<(), String
     let loudness = download::loudness(app, path).await;
     let info = db::FileInfo { size: size as i64, duration: p.duration, codec: p.codec, bitrate: p.bitrate, sample_rate: p.sample_rate, loudness };
     app.db.update_file_info(id, &info).await.map_err(|e| e.to_string())?;
-    // an AAC copy made from the old file is stale
-    let _ = tokio::fs::remove_file(app.paths.cache.join(format!("{id}.m4a"))).await;
+    // AAC copies made from the old file are stale
+    crate::remove_copies(app, id).await;
     Ok(())
 }
 

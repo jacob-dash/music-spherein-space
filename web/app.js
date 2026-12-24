@@ -722,9 +722,12 @@ const canPlay = {
   vorbis: !!audio.canPlayType('audio/ogg; codecs="vorbis"'),
   flac: !!audio.canPlayType('audio/flac'),
 };
-function streamUrl(t) {
+function streamUrl(t, aac = false) {
   const native = { opus: canPlay.opus, vorbis: canPlay.vorbis, flac: canPlay.flac, aac: true, mp3: true, alac: !!audio.canPlayType('audio/mp4; codecs="alac"'), pcm_s16le: true, pcm_s24le: true }[t.codec];
-  return `/stream/${t.id}${native ? '' : '?fmt=aac'}`;
+  // Where the page can't turn a loud song down (iPhones), the server sends a copy that is quieter already. Sound sent
+  // through Web Audio could be turned down here, but falls silent on some iOS versions once the phone is locked.
+  const q = [aac || !native ? 'fmt=aac' : '', !volumeWorks && !S.guest && gainFor(t) < 1 ? 'level=1' : ''].filter(Boolean).join('&');
+  return `/stream/${t.id}${q && '?'}${q}`;
 }
 
 // A minimal driver for YouTube's embed, talking to it with postMessage (the same messages
@@ -1009,8 +1012,8 @@ const Trouble = {
       return drawNowPlaying();
     }
     this.clear();
-    if (d.act === 'retry') openFile(this.rec.aac ? `/stream/${t.id}?fmt=aac` : streamUrl(t), at, want);
-    else if (d.act === 'aac') openFile(`/stream/${t.id}?fmt=aac`, at, want);
+    if (d.act === 'retry') openFile(streamUrl(t, this.rec.aac), at, want);
+    else if (d.act === 'aac') openFile(streamUrl(t, true), at, want);
     else this.passOver(t, d.act, want);
     drawNowPlaying();
   },
@@ -1164,8 +1167,8 @@ function preloadNext() {
 }
 
 // volume: perceptual curve, and loudness levelling towards -14 LUFS (only ever turns down)
-// iPhones and iPads ignore audio.volume (it always reads 1; the side buttons set the loudness): there neither the slider
-// nor the levelling does anything, so the slider isn't shown.
+// iPhones and iPads ignore audio.volume (it always reads 1; the side buttons set the loudness): there the slider isn't
+// shown, and the server does the levelling (streamUrl).
 const volumeWorks = (() => { const a = document.createElement('audio'); a.volume = 0.5; return a.volume === 0.5; })();
 document.documentElement.classList.toggle('fixed-volume', !volumeWorks);
 let volume = store.get('volume', 0.8), muted = false;

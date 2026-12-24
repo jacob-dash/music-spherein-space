@@ -1114,14 +1114,14 @@ async fn track_delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>) ->
 }
 
 /// The files of a track already gone from the index: its audio (unless another track still points
-/// at the same file), its AAC copy, its cover when nothing else uses it, and album / artist
+/// at the same file), its AAC copies, its cover when nothing else uses it, and album / artist
 /// folders left empty (never the library root).
 pub async fn remove_track_files(app: &App, t: &Track) {
     let file = PathBuf::from(&t.path);
     if !app.db.path_in_use(&t.path).await.unwrap_or(true) {
         let _ = tokio::fs::remove_file(&file).await;
     }
-    let _ = tokio::fs::remove_file(app.paths.cache.join(format!("{}.m4a", t.id))).await;
+    remove_copies(app, t.id).await;
     if let Some(cv) = &t.cover_path {
         if !app.db.cover_in_use(cv).await.unwrap_or(true) { let _ = tokio::fs::remove_file(cv).await; }
     }
@@ -1651,9 +1651,32 @@ async fn serve_file(path: &Path, req: Request) -> Response {
 #[derive(Deserialize)]
 struct StreamQ {
     fmt: Option<String>,
+    level: Option<u8>,
 }
-/// The stored file as-is (HTTP ranges, so seeking works). `?fmt=aac` is for browsers that
-/// can't play Opus/FLAC (older Safari): a 256 kbit/s AAC copy, made once and cached.
+
+/// The loudness every song is brought down to (the page does the same with its volume, gainFor in app.js).
+const LEVEL_LUFS: f64 = -14.0;
+
+/// Which copy a request needs instead of the stored file: the end of its name in the cache, and the gain in dB baked
+/// into it. `?fmt=aac` is for browsers that can't play the file, `?level=1` for those that ignore the page's volume.
+fn copy_for(q: &StreamQ, codec: &str, loudness: Option<f64>) -> Option<(&'static str, f64)> {
+    // under half a dB nobody hears, and a copy costs quality and time
+    let gain = loudness.map(|l| LEVEL_LUFS - l).filter(|g| q.level == Some(1) && *g <= -0.5);
+    match gain {
+        Some(g) => Some(("level.m4a", g)),
+        None if q.fmt.as_deref() == Some("aac") && !["aac", "mp3"].contains(&codec) => Some(("m4a", 0.0)),
+        None => None,
+    }
+}
+
+/// A track's copies in the cache, stale once its file changes or goes.
+pub async fn remove_copies(app: &App, id: i64) {
+    for end in ["m4a", "level.m4a"] {
+        let _ = tokio::fs::remove_file(app.paths.cache.join(format!("{id}.{end}"))).await;
+    }
+}
+
+/// The stored file as-is (HTTP ranges, so seeking works), or a 256 kbit/s AAC copy, made once and cached (copy_for).
 async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q): Query<StreamQ>, req: Request) -> Response {
     let t = match app.db.track(id).await {
         Ok(Some(t)) => t,
@@ -1665,12 +1688,14 @@ async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q)
         }
     };
     let path = PathBuf::from(&t.path);
-    if q.fmt.as_deref() == Some("aac") && !["aac", "mp3"].contains(&t.codec.as_str()) {
+    if let Some((end, gain)) = copy_for(&q, &t.codec, t.loudness) {
+        // The stored file will do when only the loudness was asked for; a browser that can't play it needs the copy.
+        let needed = q.fmt.is_some();
         // Converting runs ffmpeg and fills the cache: the owner's alone (a guest gets the stored file).
         if req.extensions().get::<Who>().is_none_or(|w| w.guest) {
-            return forbidden("converted streams are for the owner");
+            return if needed { forbidden("converted streams are for the owner") } else { serve_file(&path, req).await };
         }
-        let cached = app.paths.cache.join(format!("{id}.m4a"));
+        let cached = app.paths.cache.join(format!("{id}.{end}"));
         if cached.exists() {
             // the cache is trimmed least recently used first, by mtime
             let c = cached.clone();
@@ -1680,31 +1705,31 @@ async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q)
         // One conversion per song: a second request for the same song waits on its lock and then
         // finds the cached file. At most two conversions run at a time.
         static TRANSCODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        static RUNNING: Mutex<Option<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
-        let lock = RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).entry(id).or_default().clone();
+        static RUNNING: Mutex<Option<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
+        let lock = RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).entry(cached.clone()).or_default().clone();
         let held = lock.lock().await;
         if !cached.exists() {
             if disk_ok(&app).is_err() {
-                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+                return if needed { StatusCode::INSUFFICIENT_STORAGE.into_response() } else { serve_file(&path, req).await };
             }
             let _slot = TRANSCODES.acquire().await.ok();
             let part = download::TempFile(app.paths.cache.join(format!("{id}.{}.part.m4a", seq())));
             let mut c = tool(&app.paths.ffmpeg);
             c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&path)
-                .args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part.0);
+                .args(["-map", "0:a:0", "-af", &format!("volume={gain:.2}dB"), "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part.0);
             match download::run_capped(c, 900, 1 << 20).await {
                 Ok(o) if o.status.success() => { let _ = tokio::fs::rename(&part.0, &cached).await; }
                 _ => {
                     drop(held);
-                    if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&id); }
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&cached); }
+                    return if needed { StatusCode::INTERNAL_SERVER_ERROR.into_response() } else { serve_file(&path, req).await };
                 }
             }
             let dir = app.paths.cache.clone();
             tokio::task::spawn_blocking(move || trim_cache(&dir, CACHE_MAX));
         }
         drop(held);
-        if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&id); }
+        if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&cached); }
         return serve_file(&cached, req).await;
     }
     serve_file(&path, req).await
@@ -2062,6 +2087,21 @@ mod tests {
     }
 
     #[test]
+    fn only_loud_songs_or_unplayable_files_need_a_copy() {
+        let q = |fmt: Option<&str>, level| StreamQ { fmt: fmt.map(Into::into), level };
+        assert_eq!(copy_for(&q(None, None), "opus", Some(-8.0)), None);
+        assert_eq!(copy_for(&q(Some("aac"), None), "opus", Some(-8.0)), Some(("m4a", 0.0)));
+        assert_eq!(copy_for(&q(Some("aac"), None), "mp3", Some(-8.0)), None);
+        assert_eq!(copy_for(&q(None, Some(1)), "mp3", Some(-8.0)), Some(("level.m4a", -6.0)));
+        assert_eq!(copy_for(&q(Some("aac"), Some(1)), "opus", Some(-8.0)), Some(("level.m4a", -6.0)));
+        // quiet songs are never turned up, and one not measured yet stays as it is
+        for l in [Some(-20.0), Some(-13.8), None] {
+            assert_eq!(copy_for(&q(None, Some(1)), "opus", l), None);
+            assert_eq!(copy_for(&q(Some("aac"), Some(1)), "opus", l), Some(("m4a", 0.0)));
+        }
+    }
+
+    #[test]
     fn the_transcode_cache_drops_the_oldest_first() {
         let dir = std::env::temp_dir().join(format!("sphere-music-cache-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2179,6 +2219,27 @@ mod tests {
         // streams are never compressed (ranges); the service worker is served as a script
         let (s, enc, _) = call(Method::GET, format!("/stream/{}", ids[0]), None).await;
         assert_eq!((s, enc), (StatusCode::OK, None));
+
+        // a browser that ignores the page's volume gets a loud song's copy, turned down by what it is over -14 LUFS
+        let tone = lib.join("Loud.wav");
+        let mut c = tool(&app.paths.ffmpeg);
+        c.args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=997:duration=5", "-af", "volume=14dB"]).arg(&tone);
+        assert!(download::run_capped(c, 60, 1 << 20).await.unwrap().status.success());
+        let was = download::loudness(&app, &tone).await.unwrap();
+        assert!(was > -13.0, "the test's song is a loud one ({was})");
+        let loud = app.db.insert_track(&db::NewTrack {
+            title: "Loud".into(), artist: "Band".into(), album: String::new(), album_artist: String::new(), track_no: None, year: None, duration: 5.0,
+            path: tone.to_string_lossy().into_owned(), cover: None, codec: "pcm_s16le".into(), bitrate: None, sample_rate: Some(44100),
+            size: std::fs::metadata(&tone).unwrap().len() as i64, loudness: Some(was), source: "file".into(), source_id: None, source_url: None,
+        }).await.unwrap().unwrap();
+        let (s, _, _) = call(Method::GET, format!("/stream/{loud}?level=1"), None).await;
+        let copy = app.paths.cache.join(format!("{loud}.level.m4a"));
+        assert!(s == StatusCode::OK && copy.exists());
+        let now = download::loudness(&app, &copy).await.unwrap();
+        assert!((now + 14.0).abs() < 0.7, "levelled to {now} LUFS");
+        let _ = call(Method::DELETE, format!("/api/tracks/{loud}"), None).await;
+        assert!(!copy.exists(), "the copy goes with the song");
+
         let (s, _, sw) = call(Method::GET, "/sw.js".into(), None).await;
         assert!(s == StatusCode::OK && sw.as_str().unwrap().contains("music-offline"));
 
