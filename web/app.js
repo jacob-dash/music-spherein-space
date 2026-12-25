@@ -1032,7 +1032,7 @@ const More = {
     if (auto || early) this.skips.note(songName(t.id), !auto, Date.now());
   },
 };
-addEventListener('online', () => { More.after = 0; });
+addEventListener('online', () => { More.after = More.tries = 0; });
 // A song that stopped with an error, or stalled. What to do is core.js's to say (Recovery); this asks the server whether
 // it is there, waits, and tries again. While `on`, the song and its place are kept (startAt) and `want` says whether
 // it plays once it can: the play button changes only that.
