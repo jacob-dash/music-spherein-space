@@ -18,6 +18,7 @@ mod mixes;
 mod net;
 mod owners;
 mod scan;
+mod similar;
 mod sphere_auth;
 mod sphere_errors;
 mod sphere_kit;
@@ -546,6 +547,7 @@ fn app_router(app: Arc<App>) -> Router {
         .route("/api/playlists/{id}/sync", post(playlist_sync))
         .route("/api/lyrics", get(lyrics_get))
         .route("/api/radio", get(radio))
+        .route("/api/similar", get(similar::similar))
         .route("/api/library/scan", get(scan_report).post(scan_start))
         .route("/api/library/missing", post(scan_remove_missing))
         .route("/api/duplicates", get(duplicates))
@@ -845,7 +847,7 @@ async fn guard(mut req: Request, next: Next) -> Response {
 
 /// Reads that ask an outside service (YouTube Music, LRCLIB): guests share a budget for them.
 fn guest_lookup(path: &str) -> bool {
-    path == "/api/search" || path.starts_with("/api/album/") || path == "/api/radio" || path == "/api/lyrics"
+    path == "/api/search" || path.starts_with("/api/album/") || path == "/api/radio" || path == "/api/similar" || path == "/api/lyrics"
 }
 
 /// Reads only the owner may make (guests get 403).
@@ -1453,8 +1455,7 @@ struct RadioQ {
 /// Songs like this one (YouTube Music's radio for it). A song from YouTube gives its video id; any
 /// other (an upload, a file) is first found on YouTube Music by its names.
 async fn radio(State(app): State<Arc<App>>, Query(q): Query<RadioQ>) -> R {
-    let valid = |v: &str| v.len() == 11 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    let vid = match q.video_id.filter(|v| valid(v)) {
+    let vid = match q.video_id.filter(|v| ytm::valid_id(v)) {
         Some(v) => v,
         None => {
             let title: String = q.title.trim().chars().take(300).collect();
@@ -2074,7 +2075,7 @@ mod tests {
         for p in ["/api/jobsx", "/api/state", "/api/lyrics", "/api/libraryx"] {
             assert!(!owner_reads(p), "{p}");
         }
-        for p in ["/api/search", "/api/album/MPRE", "/api/radio", "/api/lyrics"] {
+        for p in ["/api/search", "/api/album/MPRE", "/api/radio", "/api/similar", "/api/lyrics"] {
             assert!(guest_lookup(p), "{p}");
         }
         assert!(!guest_lookup("/api/state"));
@@ -2292,7 +2293,9 @@ mod tests {
                 source: "file".into(), source_id: Some(format!("file:{n}")), source_url: None,
             }).await.unwrap();
         }
-        let app = Arc::new(App { db: database, ready: AtomicBool::new(true), http: reqwest::Client::new(), paths, notify: tokio::sync::Notify::new(),
+        // nothing here asks YouTube Music: every request ends at a port where nobody listens
+        let http = reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap()).build().unwrap();
+        let app = Arc::new(App { db: database, ready: AtomicBool::new(true), http, paths, notify: tokio::sync::Notify::new(),
             ytdlp_version: RwLock::new(String::new()), proxy_port: 0, leader: AtomicBool::new(false),
             stop: tokio::sync::watch::channel(false).0, workers: Mutex::new(Vec::new()), scan: Mutex::new(scan::Report::default()) });
         let _ = LOCAL_TOKEN.set("ab".repeat(32));

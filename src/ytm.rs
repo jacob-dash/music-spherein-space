@@ -9,7 +9,7 @@ const SONGS: &str = "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
 const ALBUMS: &str = "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
 const LABELS: &[&str] = &["Song", "Video", "Album", "Single", "EP", "Playlist", "Artist", "Episode"];
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Song {
     pub video_id: String,
     pub title: String,
@@ -248,6 +248,10 @@ pub async fn album(http: &reqwest::Client, browse_id: &str) -> Result<AlbumPage,
         return Err("album not found".into());
     }
     Ok(p)
+}
+
+pub fn valid_id(v: &str) -> bool {
+    v.len() == 11 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Songs like this one: YouTube Music's radio for a song (its "up next" list), without the song itself.

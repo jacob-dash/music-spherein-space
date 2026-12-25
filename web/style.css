@@ -268,7 +268,9 @@ label.check input { accent-color: var(--accent); width: 16px; height: 16px; }
 .queue[hidden] { display: none; }
 .queue-head { display: flex; align-items: center; padding: 14px 12px 8px 16px; }
 .queue-head h2 { font-size: 1em; }
-.queue-head .icon-btn { margin-left: auto; }
+.queue-head .icon-btn, .queue-head .check { margin-left: auto; }
+.queue-head .check { font-size: .9em; }
+.queue-head .check + .icon-btn { margin-left: 8px; }
 .queue-list { overflow-y: auto; padding: 0 8px 16px; display: grid; align-content: start; gap: 2px; }
 .queue-list h3 { font-size: .8em; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; padding: 12px 8px 6px; }
 .qi { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 5px 8px; border-radius: 6px; cursor: pointer; }

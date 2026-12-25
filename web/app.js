@@ -151,7 +151,9 @@ const Device = (() => {
   const name = TV.on ? 'TV' : has([[/iPhone/, 'iPhone'], [/iPad/, 'iPad'], [/Android.*Mobile/, 'Android phone'], [/Android/, 'Android tablet']])
     // an iPad says it is a Mac, but no Mac has a touch screen
     || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1 ? 'iPad' : `${app} on ${has([[/Windows/, 'Windows'], [/Mac/, 'Mac'], [/CrOS/, 'ChromeOS'], [/Linux/, 'Linux']]) || 'a computer'}`);
-  return { browser, id: `${browser}.${tab}`, name };
+  // where a page in a pocket may not stream from YouTube
+  const pocket = !TV.on && /^(iPhone|iPad|Android)/.test(name);
+  return { pocket, browser, id: `${browser}.${tab}`, name };
 })();
 
 function toast(msg) {
@@ -214,6 +216,11 @@ function previewOf(s, opts = {}) {
       art: s.cover || opts.cover || null, duration: s.duration || 0, liked: false, radio: !!opts.radio });
   }
   return id;
+}
+// What makes two of them the same song: one streamed and one in the library, a "feat." or not.
+function songName(id) {
+  const t = T(id);
+  return t ? `${norm(t.artist.split(', ')[0])}\u0001${norm(t.title.replace(/\s*[([](feat|ft\.|with )[^)\]]*[)\]]/i, ''))}` : String(id);
 }
 const albumKey = (t) => `${t.album_artist || t.artist}\u0001${t.album}`;
 function albums() {
@@ -868,7 +875,7 @@ let swapTok = 0;
 // The queue (core.js has its rules) and what playing from it does to the page.
 const Q = new (class extends Core.Queue {
   constructor() {
-    super({ has: (id) => !!T(id), resolve: (id) => S.bySource?.get(id) || id });
+    super({ has: (id) => !!T(id), resolve: (id) => S.bySource?.get(id) || id, sure: (id) => !(Device.pocket && T(id)?.preview) });
     this.playing = false; this.waiting = false;
   }
   // Everything another page needs to go on from here, but the place in the song.
@@ -901,7 +908,7 @@ const Q = new (class extends Core.Queue {
     id = this.resolve(id);
     const t = T(id); if (!t) return;
     Plays.end('skipped');   // unless it ended by itself, which said so already
-    Trouble.newSong(auto);
+    Trouble.newSong(auto); More.then = null;
     this.current = id; this.waiting = false; this.playing = false; swapTok++;
     if (t.preview) {
       audio.pause(); audio.removeAttribute('src'); audio.load();
@@ -953,11 +960,14 @@ const Q = new (class extends Core.Queue {
     if (P.paused) P.play(); else P.pause();
   }
   next(auto = false) {
+    More.passed(auto);
     if (auto && this.repeat === 'one') { P.time = 0; P.play(); return; }
     const id = this.forward();
     if (id != null) this.load(id, 0, true, auto);
-    else if (auto) { P.pause(); P.time = 0; }
+    else if (!More.now(auto) && auto) this.ended();
   }
+  ended() { P.pause(); P.time = 0; this.playing = false; drawControls(); this.save(); }
+  switchKeep(on) { this.setKeep(on); if (!on) More.then = null; drawControls(); drawQueue(); this.save(); }
   prev() {
     const id = P.time > 3 ? null : this.back();
     if (id == null) P.time = 0; else this.load(id);
@@ -966,10 +976,57 @@ const Q = new (class extends Core.Queue {
   enqueue(ids) { this.upNext.push(...ids); this.added(); }
   added() { if (!this.current) this.next(); drawQueue(); this.save(); }
   setShuffle(on) { this.reshuffle(on); drawControls(); drawQueue(); this.save(); }
-  cycleRepeat() { this.nextRepeat(); drawControls(); this.save(); }
+  cycleRepeat() { this.nextRepeat(); drawControls(); drawQueue(); this.save(); }
   adopt(ids, label, href) { this.adoptList(ids, label, href); drawQueue(); drawFull(); this.save(); }
 })();
 
+// Similar songs for a list about to run out (core.js: short, extend; similar.rs picks them). Asked for while the last few
+// songs still play, so that they are there, and the next one loaded, before anything falls silent. Only a page that plays
+// adds them, to its own queue: the shared one has one holder, so two devices never both extend it.
+const More = {
+  busy: false, after: 0,
+  then: null,   // {id, auto}: the list ran out at this song before they came, and goes on when they do
+  skips: new Core.Skips({ get: () => store.get('skips', []), set: (v) => store.set('skips', v) }),
+  look() { if (Q.playing && !P.paused && Q.short(3)) this.fill(); },
+  // The list ran out. False: that is the end of it.
+  now(auto) {
+    if (Q.playing === false && !auto || !Q.short(1)) return false;
+    this.then = { id: Q.current, auto };
+    this.fill(true);
+    return true;
+  },
+  async fill(must = false) {
+    if (this.busy || (!must && Date.now() < this.after)) return;
+    this.busy = true;
+    const list = Q.list, ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000);
+    let songs = [];
+    try {
+      const r = await fetch(`/api/similar?seeds=${encodeURIComponent(Q.seeds().join(','))}${Device.pocket ? '&library=1' : ''}`, { redirect: 'manual', signal: ctl.signal });
+      if (r.ok) songs = (await r.json()).songs;
+    } catch { /* no connection: later */ }
+    clearTimeout(timer);
+    this.busy = false;
+    const then = this.then?.id === Q.current ? this.then : null;
+    if (list !== Q.list) { if (then) this.fill(true); return; }   // these were for another list
+    this.then = null;
+    let added = 0;
+    // paused, taken by another device, or switched off meanwhile: nothing to go on with
+    if (Q.short(3) && (then || (Q.playing && !P.paused))) {
+      const skipped = this.skips.ids(Date.now());
+      added = Q.extend(songs.map((s) => previewOf(s, { radio: true })).filter((id) => !skipped.has(songName(id))), 10, songName);
+      this.after = added ? 0 : Date.now() + 30000;
+    }
+    if (added) { drawQueue(); Q.save(); }
+    if (then && added) Q.next(true); else if (then?.auto) Q.ended();
+  },
+  // The current song is left by the next button, or ended (auto). The server hears only of the owner's library songs.
+  passed(auto) {
+    const t = T(Q.current);
+    if (!t || !(t.preview || S.guest) || Trouble.on) return;
+    const early = P.time < (P.duration || t.duration) / 2;
+    if (auto || early) this.skips.note(songName(t.id), !auto, Date.now());
+  },
+};
 // A song that stopped with an error, or stalled. What to do is core.js's to say (Recovery); this asks the server whether
 // it is there, waits, and tries again. While `on`, the song and its place are kept (startAt) and `want` says whether
 // it plays once it can: the play button changes only that.
@@ -1022,6 +1079,7 @@ const Trouble = {
     Plays.end('stopped');
     const id = act === 'skip' ? Q.forward() : null;
     if (id != null) { toast(`Couldn't play “${t.title}”; skipped`); Q.load(id, 0, true, true); return; }
+    if (act === 'skip' && More.now(true)) return;
     toast(act === 'skip' ? `Couldn't play “${t.title}”` : 'Several songs in a row wouldn\'t play, so it stopped here.');
     audio.pause(); Q.playing = false; Q.save();
   },
@@ -1101,6 +1159,7 @@ const Shared = {
   see(session) {
     if (this.holder.see(session)) {
       const was = Q.playing;
+      More.then = null;
       Plays.end('stopped');
       P.pause();
       if (was) toast(`Playing on ${session.name} now`);
@@ -1227,8 +1286,8 @@ function applyVolume() {
 $('volume').addEventListener('input', (e) => { volume = e.target.value / 100; muted = false; applyVolume(); store.set('volume', volume); });
 $('mute').addEventListener('click', () => { muted = !muted; applyVolume(); });
 
-function onPlay() { Q.playing = true; drawControls(); markPlaying(); Shared.soon(); Shared.draw(); }
-function onPause() { Q.playing = false; drawControls(); markPlaying(); Q.save(); Shared.draw(); }
+function onPlay() { Q.playing = true; More.then = null; drawControls(); markPlaying(); Shared.soon(); Shared.draw(); }
+function onPause() { Q.playing = false; if (!More.then?.auto) More.then = null; drawControls(); markPlaying(); Q.save(); Shared.draw(); }
 // Both elements get every listener; only the one playing (`audio`) counts.
 const onAudio = (type, fn) => AUDIOS.forEach((a) => a.addEventListener(type, (e) => { if (e.currentTarget === audio) fn(e); }));
 // Jumps, pauses and stalls: nothing is heard until the next tick, and the wait for data starts anew.
@@ -1256,7 +1315,7 @@ function onTime() {
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); Q.save(true); }
   Shared.beat();
   if (t && !t.preview && P.time > 15) preloadNext();
-  if (t && P.time > 1) Copies.ahead();
+  if (t && P.time > 1) { More.look(); Copies.ahead(); }
   syncLyrics();
 }
 onAudio('timeupdate', () => {
@@ -1301,6 +1360,7 @@ function drawControls() {
     rp.title = { off: 'Repeat', all: 'Repeat all', one: 'Repeat one' }[Q.repeat];
     setIcon($(p + 'prev'), 'prev'); setIcon($(p + 'next'), 'next');
   }
+  $('keep').checked = Q.keep;
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = Q.playing ? 'playing' : 'paused';
 }
 function drawNowPlaying() {
@@ -1346,7 +1406,7 @@ function drawFull() {
   $('full-art').replaceChildren(cover(t));
   $('full-title').replaceChildren(el('b', { text: t.title }), el('small', { text: t.artist }));
   const lk = $('full-like'); setIcon(lk, t.liked ? 'heartFill' : 'heart'); lk.classList.toggle('liked', t.liked); lk.hidden = !!t.preview;
-  $('full-context').textContent = Q.label || 'Now playing';
+  $('full-context').textContent = (Q.index >= Q.own && Q.ctx[Q.index] === Q.current ? 'Similar songs' : Q.label) || 'Now playing';
   const f = $('full'); f.style.removeProperty('--tint'); tint(f, t.cover ? t.id : null);
 }
 function openFullPlayer() { drawFull(); $('full').hidden = false; history.pushState({ full: true }, ''); if (TV.on) $('full-pp').focus(); }
@@ -1453,6 +1513,7 @@ function syncLyrics() {
 }
 $('queue-btn').append(icon('queue')); $('queue-btn').onclick = () => toggleQueue();
 $('queue-close').append(icon('close')); $('queue-close').onclick = () => toggleQueue(false);
+$('keep').onchange = (e) => Q.switchKeep(e.target.checked);
 function drawQueue() {
   if ($('queue').hidden) return;
   const list = $('queue-list');
@@ -1462,11 +1523,13 @@ function drawQueue() {
       el('div', {}, el('b', { text: t.title }), el('small', { text: t.artist })),
       onremove ? el('div', { class: 'acts', 'data-tv-skip': true }, iconBtn('close', 'Remove from queue', onremove)) : el('span'));
   };
-  const rest = Q.ctx.slice(Q.index + 1, Q.index + 61);
+  const from = Q.index + 1, rest = Q.ctx.slice(from, Math.min(from + 60, Q.end)), own = Math.max(0, Q.own - from);
+  const row = (id, i) => item(id, () => Q.load(Q.jumpList(i)), () => { Q.dropList(i); drawQueue(); Q.save(); });
   redraw(list, ...[
     el('h3', { text: 'Now playing' }), Q.current ? item(Q.current, () => Q.toggle(), null, true) : el('p', { class: 'hint', text: 'Nothing playing' }),
     Q.upNext.length ? [el('h3', { text: 'Next in queue' }), Q.upNext.map((id, i) => item(id, () => Q.load(Q.jumpNext(i)), () => { Q.dropNext(i); drawQueue(); Q.save(); }))] : null,
-    rest.length ? [el('h3', { text: `Next from ${Q.label || 'list'}` }), rest.map((id, i) => item(id, () => Q.load(Q.jumpList(i)), () => { Q.dropList(i); drawQueue(); Q.save(); }))] : null,
+    rest.length && own ? [el('h3', { text: `Next from ${Q.label || 'list'}` }), rest.slice(0, own).map(row)] : null,
+    rest.length > own ? [el('h3', { text: 'Similar songs' }), rest.slice(own).map((id, i) => row(id, own + i))] : null,
   ].flat(3).filter(Boolean));
 }
 

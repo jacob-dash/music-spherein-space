@@ -26,9 +26,10 @@ pub fn core_title(title: &str) -> String {
     norm(core)
 }
 
-fn key(t: &Track) -> Option<String> {
-    let artist = norm(t.artist.split(", ").next().unwrap_or(&t.artist));
-    let title = core_title(&t.title);
+/// Main artist and title, as the same song would have them anywhere.
+pub fn key(artist: &str, title: &str) -> Option<String> {
+    let artist = norm(artist.split(", ").next().unwrap_or(artist));
+    let title = core_title(title);
     (!title.is_empty()).then(|| format!("{artist}\u{1}{title}"))
 }
 
@@ -37,7 +38,7 @@ fn key(t: &Track) -> Option<String> {
 pub fn groups(tracks: &[Track]) -> Vec<Vec<&Track>> {
     let mut by_key: HashMap<String, Vec<&Track>> = HashMap::new();
     for t in tracks {
-        if let Some(k) = key(t) {
+        if let Some(k) = key(&t.artist, &t.title) {
             by_key.entry(k).or_default().push(t);
         }
     }

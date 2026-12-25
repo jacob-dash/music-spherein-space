@@ -71,6 +71,10 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
   queued. When the file lands, playback moves to the local copy at the same position. If YouTube will
   not embed a song, it starts as soon as the download finishes.
 - Queue, shuffle, repeat, liked songs, play counts, albums and artists.
+- **Keep playing** (the switch in the queue, on at first): when a list runs out, songs like its last ones follow, ten at a
+  time, without those skipped lately ([`src/similar.rs`](src/similar.rs) has the rules). They wait at the end of the queue
+  under "Similar songs". Phones get songs from the library only, as a locked one may not stream from YouTube. Repeat goes
+  before it: with a repeat mode on, nothing is added, and "repeat all" starts over before songs added earlier.
 - Near-gapless playback: once a song is well under way, the next one loads into a second audio element,
   and the two swap when it starts.
 - **A lost connection doesn't lose the song**: the player waits, keeps its place and carries on when the server answers
@@ -314,6 +318,7 @@ Answers are JSON; errors are `{"error": "..."}`.
 | POST | `/api/playlists/{id}/sync` | owner | Queue the songs added to the playlist's source link since the last sync. |
 | GET | `/api/lyrics?artist=&title=&album=&duration=` | signed in | LRCLIB lyrics: `found`, `synced` (LRC), `plain`, `instrumental`. Cached; misses are asked again after 7 days. |
 | GET | `/api/radio?video_id=` or `?artist=&title=&duration=` | signed in | Songs like this one (YouTube Music's radio), marked like search results. |
+| GET | `/api/similar?seeds=&library=` | signed in | What follows a list that ran out: up to 100 songs like the `seeds` (up to three, comma separated: track ids or `yt:<video id>`), best first, each `{track_id}` or a song like a radio's. `library=1`: library songs only. Guests' answers use nothing from the owner's plays or likes. |
 | GET | `/api/library/scan` | owner | The last (or running) rescan: counts, errors, songs without a file. |
 | POST | `/api/library/scan` | owner | Start a rescan of the library folder (202; 409 while one runs). |
 | POST | `/api/library/missing` | owner | Remove `ids` a scan found without a file (a file that is back is kept). |
@@ -333,7 +338,7 @@ get 403 on every write.
 | Caller | How it is recognised | What it may do |
 | --- | --- | --- |
 | **Owner** | `Host` is the public name, a valid v2 `X-Sphere-Auth` assertion that names that host, and its `sub` is an allowed owner id | Everything |
-| **Guest link** | Same, with `"guest"` in the assertion's `amr` (guest links carry the owner's `sub`) | Browse, play and like songs, lyrics and radio. Likes go to a separate guest set; plays are not counted; the owner's play counts, last-played times and likes are hidden. Searches, album pages, radios and lyrics share a budget of 30 per minute. No downloads, job list, listening history, mixes, shared queue, uploads, tag edits, playlist changes, rescans or duplicates, and no AAC conversions. |
+| **Guest link** | Same, with `"guest"` in the assertion's `amr` (guest links carry the owner's `sub`) | Browse, play and like songs, lyrics, radio and similar songs. Likes go to a separate guest set; plays are not counted; the owner's play counts, last-played times and likes are hidden. Searches, album pages, radios, similar songs and lyrics share a budget of 30 per minute. No downloads, job list, listening history, mixes, shared queue, uploads, tag edits, playlist changes, rescans or duplicates, and no AAC conversions. |
 | **API key** | `"api"` in `amr` (keys made at the gateway's API host) | Read only |
 | **This machine** | `Host` is `127.0.0.1` or `localhost`, the connection comes from a loopback address, and no forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-*`, `Via`) is present | Read. Writes also need the `X-Music-Token` header with the local token. |
 
@@ -484,6 +489,7 @@ PostgreSQL rows that are not in the SQLite file; `--rename` renames `music.db` t
 │   ├── ytm.rs            YouTube Music search, album pages and radios (its web API)
 │   ├── scan.rs           library folder rescan
 │   ├── dupes.rs          duplicate finder
+│   ├── similar.rs        what follows a list that ran out
 │   ├── lyrics.rs         LRCLIB lyrics
 │   ├── spotify.rs        Spotify playlist/album/track lists (embed page)
 │   ├── deezer.rs         Deezer lists and metadata lookups (public API)

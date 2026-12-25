@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
-const { Queue, Recovery, verdict, MAX_BROKEN, Listen, Outbox, Holder } = createRequire(import.meta.url)('../../web/core.js');
+const { Queue, Recovery, verdict, MAX_BROKEN, Listen, Outbox, Skips, Holder } = createRequire(import.meta.url)('../../web/core.js');
 const queue = (ids = [1, 2, 3, 4], start = 0, opts) => { const q = new Queue(opts); q.current = q.setList(ids, start, 'List', '#/x'); return q; };
 const step = (q) => { const id = q.forward(); if (id != null) q.current = id; return id; };
 
@@ -66,6 +66,117 @@ test('jumping and removing in either part of the queue', () => {
   q.dropList(1);   // the 3
   assert.deepEqual([q.upNext, q.ctx, q.orig], [[], [1, 2, 4, 5], [1, 2, 4, 5]]);
   assert.equal(q.jumpList(1), 4);
+});
+
+// A list with similar songs behind it.
+const kept = (opts) => { const q = queue([1, 2, 3], 1, opts); assert.equal(q.extend([11, 12, 13], 10), 3); return q; };
+
+test('similar songs are wanted for the last few songs of a list, not while a repeat mode is on', () => {
+  const q = queue([1, 2, 3, 4, 5], 0);
+  assert.equal(q.short(3), false);
+  q.index = 2;
+  assert.equal(q.short(3), true);
+  q.upNext = [9];
+  assert.equal(q.short(3), false, 'what the listener queued plays first');
+  q.upNext = [];
+  for (const repeat of ['all', 'one']) { q.repeat = repeat; assert.equal(q.short(3), false, repeat); }
+  q.repeat = 'off'; q.keep = false;
+  assert.equal(q.short(3), false, 'switched off');
+  assert.equal(new Queue().short(3), false, 'nothing plays');
+});
+
+test('they follow the list, and are looked for by its last songs and the last one added', () => {
+  const q = queue([1, 2, 3], 1);
+  assert.deepEqual(q.seeds(), [3, 2, 1]);
+  q.extend([11, 3, 12, 12], 10);
+  assert.deepEqual([q.ctx, q.more, q.orig], [[1, 2, 3, 11, 12], 2, [1, 2, 3]], 'none twice, none the list has');
+  assert.deepEqual(q.seeds(), [12, 3, 2]);
+  assert.deepEqual([step(q), step(q), step(q), step(q)], [3, 11, 12, null]);
+  const one = new Queue(); one.current = 7;
+  assert.deepEqual(one.seeds(), [7], 'a song without a list');
+  one.extend([8], 10);
+  assert.equal(step(one), 8);
+});
+
+test('the same song under another id is not added', () => {
+  const name = (id) => ({ 'yt:x': 'a', 1: 'a' })[id] || id;
+  const q = queue([1, 2], 1);
+  q.extend(['yt:x', 5, 6], 1, name);
+  assert.deepEqual(q.ctx, [1, 2, 5]);
+});
+
+test('when all similar songs have played, those longest ago come again', () => {
+  const all = Array.from({ length: 10 }, (_, i) => i);
+  const q = queue(all, 9);
+  assert.equal(q.extend(all, 3), 3);
+  assert.deepEqual(q.ctx.slice(10), [0, 1, 2]);
+  assert.equal(queue([1], 0).extend([1], 3), 0, 'never the song that plays');
+});
+
+test('repeat all starts over before the similar songs, and drops them then', () => {
+  const q = kept();
+  q.repeat = 'all';
+  assert.deepEqual([step(q), q.ahead(4)], [3, [1, 2, 3]]);
+  assert.equal(q.following(), 1);
+  assert.deepEqual([step(q), q.ctx, q.more], [1, [1, 2, 3], 0]);
+  const at = kept();
+  step(at); step(at); at.repeat = 'all';   // switched on at a similar song
+  assert.equal(at.following(), 1);
+  assert.equal(step(at), 1);
+  const alone = new Queue(); alone.current = 7; alone.extend([8, 9], 10); alone.repeat = 'all';
+  assert.deepEqual([step(alone), step(alone), step(alone)], [8, 9, 8], 'without a list they are all there is');
+});
+
+test('shuffling leaves the similar songs at the end', () => {
+  const q = kept();
+  q.reshuffle(true);
+  assert.deepEqual([q.ctx[0], q.ctx.slice(3), q.more, q.index], [2, [11, 12, 13], 3, 0]);
+  q.reshuffle(false);
+  assert.deepEqual([q.ctx, q.index], [[1, 2, 3, 11, 12, 13], 1]);
+  step(q); step(q); step(q);   // at 12
+  for (const on of [true, false]) { q.reshuffle(on); assert.deepEqual([q.ctx[q.index], q.following(), q.more], [12, 13, 3]); }
+});
+
+test('removing, deleting and switching off keep count of them', () => {
+  const gone = new Set();
+  const q = kept({ has: (id) => !gone.has(id) });
+  q.dropList(1);   // 11
+  assert.deepEqual([q.ctx, q.more], [[1, 2, 3, 12, 13], 2]);
+  q.dropList(0);   // 3
+  assert.deepEqual([q.ctx, q.more, q.orig], [[1, 2, 12, 13], 2, [1, 2]]);
+  gone.add(12); gone.add(1); q.clean();
+  assert.deepEqual([q.ctx, q.more, q.index], [[2, 13], 1, 0]);
+  q.setKeep(false);
+  assert.deepEqual([q.ctx, q.more], [[2], 0]);
+  const at = kept();
+  step(at); step(at); at.setKeep(false);
+  assert.deepEqual([at.ctx, at.more, step(at)], [[1, 2, 3, 11], 1, null], 'the one that plays stays');
+  at.setList([5], 0);
+  assert.deepEqual([at.ctx, at.more], [[5], 0], 'a new list has none');
+});
+
+test('they go along to another device, which plays the ones it is sure of first', () => {
+  const q = kept();
+  const there = new Queue({ sure: (id) => id !== 11 });
+  there.setState(JSON.parse(JSON.stringify(q.state()))); there.current = 2;
+  assert.deepEqual([there.ctx, there.more, there.keep, there.index], [[1, 2, 3, 12, 13, 11], 3, true, 1]);
+  step(there); step(there);
+  assert.equal(there.short(3), true, 'one sure song left');
+  there.extend([14], 10);
+  assert.deepEqual(there.ctx.slice(there.index), [12, 13, 14, 11]);
+  q.setKeep(false);
+  there.setState(q.state());
+  assert.equal(there.keep, false);
+  there.setState({ ctx: [1], index: 0, more: 99 });
+  assert.deepEqual([there.more, there.keep], [1, true], 'nonsense, and a queue from before the switch');
+});
+
+test('streamed songs skipped lately are remembered until heard or a week old', () => {
+  let kept = [];
+  const s = new Skips({ get: () => kept, set: (v) => { kept = v; } }), day = 86400000;
+  s.note('a', true, 0); s.note('b', true, day); s.note('c', true, day); s.note('c', false, day);
+  assert.deepEqual([...s.ids(2 * day)], ['a', 'b']);
+  assert.deepEqual([...s.ids(7.5 * day)], ['b']);
 });
 
 test('a deleted song leaves the queue and the place in it stays', () => {

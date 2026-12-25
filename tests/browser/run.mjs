@@ -255,6 +255,78 @@ run('one tap on "Continue here" is enough on an iPhone', async ({ open }) => {
   }
 });
 
+const asked = (proxy) => proxy.log.filter((l) => /\/api\/similar/.test(l));
+const TITLES = "Q.ctx.map((id) => T(id).title)";
+const ID = (n) => `S.order.find((id) => T(id).title === 'Song ${n}')`;
+const ONLY = (n) => `Q.playList([${ID(n)}], 0, 'One song', '#/library')`;
+
+run('similar songs follow a list that ran out, and move along with the queue', async ({ open, proxy }) => {
+  const desk = await open();
+  const ids = await desk.eval(`[${ID(1)}, ${ID(3)}, ${ID(5)}]`);
+  proxy.answer = (req) => (/^\/api\/similar/.test(req.url) ? { status: 200, body: { songs: [{ track_id: ids[0] }, { video_id: 'streamed001', title: 'From YouTube', artist: 'Someone', duration: 100 }, { track_id: ids[1] }, { track_id: ids[2] }] } } : null);
+  await desk.eval('toggleQueue(true)');
+  await desk.eval(ONLY(7));   // 5 seconds long
+  await desk.until('they are in the queue', "/Similar songs.*Song 1.*From YouTube.*Song 3/s.test($('queue-list').textContent)");
+  if (process.env.SHOTS) await desk.shot(path.join(process.env.SHOTS, 'similar.png'));
+  assert.equal(await desk.eval('Q.current'), await desk.eval(ID(7)), 'while the song still plays');
+  await playing(desk, 'Song 1', 2);
+  await desk.until('the desk holds the queue', 'Shared.holder.held');
+  await sleep(1500);
+  assert.equal(asked(proxy).length, 1);
+  assert.doesNotMatch(asked(proxy)[0], /library=1/);
+  const phone = await open({ size: { width: 390, height: 844, mobile: true }, userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36' });
+  await phone.until('the offer', "!$('elsewhere').hidden");
+  proxy.answer = null;
+  await phone.eval("$('take-over').click()");
+  await playing(phone, 'Song 1', 2);
+  assert.deepEqual((await phone.eval(TITLES)).slice(0, 4), ['Song 7', 'Song 1', 'Song 3', 'Song 5'], 'library songs first on a phone');
+  assert.ok((await phone.eval(TITLES)).includes('From YouTube'), 'the streamed one is still there');
+  await phone.eval('toggleQueue(true)');
+  await phone.until('shown there too', "/Similar songs.*Song 3.*From YouTube/s.test($('queue-list').textContent)");
+  if (process.env.SHOTS) await phone.shot(path.join(process.env.SHOTS, 'similar-phone.png'));
+  await desk.until('the desk stops', '!Q.playing && audio.paused', 15000);
+  const before = await desk.eval(TITLES);
+  await phone.eval(`Q.load(Q.jumpList(1))`);   // two left: the phone asks
+  await phone.until('the phone added more', "Q.more > 4", 20000);
+  assert.match(asked(proxy).at(-1), /library=1/);
+  await sleep(3000);
+  assert.deepEqual(await desk.eval(TITLES), before, 'the desk added nothing');
+  assert.equal(await phone.eval('Q.ctx.filter((id) => T(id).preview).length'), 1, 'and only library songs');
+  await phone.eval('P.pause()');
+  await sleep(1500);
+});
+
+run('a repeat mode goes first, and switched off the music ends with the list', async ({ open, proxy }) => {
+  const page = await open();
+  const LIST = `Q.playList([${ID(7)}, ${ID(8)}], 0, 'Two songs', '#/library')`;
+  await page.eval(`Q.cycleRepeat(); ${LIST}`);
+  await playing(page, 'Song 8', 1);
+  await playing(page, 'Song 7', 1);
+  assert.deepEqual([asked(proxy), await page.eval('Q.repeat')], [[], 'all']);
+  await page.eval('Q.cycleRepeat(); Q.cycleRepeat()');
+  await page.until('off again, they come', 'Q.more > 0');
+  await page.eval("toggleQueue(true); $('keep').click()");
+  assert.deepEqual(await page.eval(TITLES), ['Song 7', 'Song 8']);
+  await page.until('it ends', "!Q.playing && audio.paused && T(Q.current).title === 'Song 8'", 20000);
+  const n = asked(proxy).length;
+  await sleep(2000);
+  assert.deepEqual([asked(proxy).length, await page.eval('Q.playing')], [n, false]);
+});
+
+// The answer takes longer than the song: the music goes on when it is there, without a tap.
+run('a locked iPhone goes on with library songs after the last one', async ({ open, proxy }) => {
+  proxy.before = (req) => (/^\/api\/similar/.test(req.url) ? sleep(8000) : null);
+  const phone = await open({ ...IPHONE, userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' });
+  await phone.eval(`addEventListener('click', () => { ${ONLY(7)}; }, { once: true })`);
+  await phone.tap('#view h1');
+  await phone.until('it plays', "T(Q.current).title === 'Song 7' && !audio.paused", 60000);
+  await phone.until('it goes on by itself', "T(Q.current).title !== 'Song 7' && !audio.paused && audio.currentTime > 1", 60000);
+  assert.match(asked(proxy)[0], /library=1/);
+  assert.equal(await phone.eval('Q.ctx.some((id) => T(id).preview)'), false);
+  await phone.eval('P.pause()');
+  await sleep(1500);
+});
+
 run('a TV remote reaches everything', async ({ open, proxy }) => {
   const page = await open({ size: { width: 1920, height: 1080 }, userAgent: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0 TV Safari/537.36' });
   const at = () => page.eval("(() => { const a = document.activeElement; return { cls: a.className, id: a.id, text: a.textContent.slice(0, 40), inView: $('view').contains(a) }; })()");

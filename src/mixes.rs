@@ -22,7 +22,7 @@ const REPEAT_DAYS: i64 = 30;
 const ARTIST_DAYS: i64 = 90;
 const FORGOTTEN_DAYS: i64 = 60;
 const OFTEN: i64 = 3;
-const SITTING: i64 = 45 * 60;
+pub const SITTING: i64 = 45 * 60;
 const ARTIST_MIXES: usize = 3;
 /// A mix shorter than this isn't one.
 const MIN_SONGS: usize = 5;
@@ -47,10 +47,10 @@ pub struct Heard {
     pub skipped: bool,
 }
 impl Heard {
-    fn good(&self) -> bool {
+    pub fn good(&self) -> bool {
         self.listened >= self.duration * HEARD_ENOUGH
     }
-    fn early_skip(&self) -> bool {
+    pub fn early_skip(&self) -> bool {
         self.skipped && self.listened < self.duration / 2.0
     }
 }
@@ -68,8 +68,13 @@ pub struct Mix {
     pub songs: Vec<Pick>,
 }
 
+/// A song's plays, oldest first, that hold two early skips among the last three.
+pub fn put_off(plays: &[&Heard]) -> bool {
+    plays.iter().rev().take(3).filter(|h| h.early_skip()).count() >= 2
+}
+
 /// The artist a song counts for: the first one named.
-fn first_artist(s: &str) -> &str {
+pub fn first_artist(s: &str) -> &str {
     s.split(", ").next().unwrap_or(s)
 }
 
@@ -103,7 +108,7 @@ pub fn mixes(songs: &[Song], heard: &[Heard], now: i64) -> Vec<Mix> {
         plays.entry(h.track).or_default().push(h);
     }
     let put_off: HashSet<i64> =
-        plays.iter().filter(|(_, p)| p.iter().rev().take(3).filter(|h| h.early_skip()).count() >= 2).map(|(id, _)| *id).collect();
+        plays.iter().filter(|(_, p)| put_off(p)).map(|(id, _)| *id).collect();
     let weight = |h: &Heard| 0.5f64.powf((now - h.at).max(0) as f64 / DAY as f64 / HALF_LIFE_DAYS);
     let good_since = |id: i64, days: i64| -> Vec<&Heard> {
         plays.get(&id).into_iter().flatten().copied().filter(|h| h.good() && h.at > now - days * DAY).collect()
