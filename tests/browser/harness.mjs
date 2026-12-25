@@ -5,12 +5,14 @@
 //   MUSIC_WEB                 serve the page from this folder instead of the one built into the server
 //   MUSIC_TEST_EXE            a test build made before, instead of building now
 //   MUSIC_BROWSER             the browser's exe (default: Playwright's newest headless Chromium)
+//   MUSIC_PLAYWRIGHT          the folder of an installed `playwright` package: run in its WebKit (Safari's engine) instead
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export async function until(what, fn, ms = 15000, every = 100) {
@@ -51,10 +53,11 @@ export async function startServer(repo) {
 // (the browser still says it is online: a dead tunnel, a router without internet).
 export async function startProxy(target) {
   const socks = new Set();
-  const state = { cut: false, log: [], answer: null };
-  const srv = http.createServer((req, res) => {
+  const state = { cut: false, log: [], answer: null, before: null };   // before: an async step ahead of the server's answer
+  const srv = http.createServer(async (req, res) => {
     if (state.cut) return req.socket.destroy();
     state.log.push(`${req.method} ${req.url}`);
+    if (state.before) { await state.before(req); if (res.destroyed) return; }
     const own = state.answer?.(req);
     if (own) { res.writeHead(own.status, { 'content-type': 'application/json' }); return res.end(JSON.stringify(own.body ?? {})); }
     const file = process.env.MUSIC_WEB && path.join(process.env.MUSIC_WEB, req.url === '/' ? 'index.html' : path.basename(req.url.split('?')[0]));
@@ -88,6 +91,7 @@ function browserExe() {
   return path.join(root, dir, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
 }
 export async function startBrowser() {
+  if (process.env.MUSIC_PLAYWRIGHT) return startWebKit(process.env.MUSIC_PLAYWRIGHT);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'music-chromium-'));
   const child = spawn(browserExe(), ['--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--mute-audio',
     '--autoplay-policy=no-user-gesture-required', '--disable-gpu', 'about:blank'], { stdio: 'ignore' });
@@ -144,10 +148,42 @@ export async function startBrowser() {
         await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode });
       },
       async shot(file) { const { data } = await cdp('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(file, Buffer.from(data, 'base64')); },
+      // a real tap or click on it, which counts as one for the rules about playing
+      async tap(selector) {
+        const [x, y] = await page.eval(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+        for (const type of ['mousePressed', 'mouseReleased']) await cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+      },
       close: () => send('Target.disposeBrowserContext', { browserContextId }).catch(() => {}),
     };
     await page.go();
     return page;
   }
   return { open, stop };
+}
+
+// The same page object over Playwright's WebKit.
+async function startWebKit(folder) {
+  const { webkit } = await import(pathToFileURL(path.join(folder, 'index.mjs')).href);
+  const browser = await webkit.launch();
+  async function open(url, opts = {}) {
+    const { mobile, ...viewport } = { width: 1280, height: 800, mobile: false, ...opts.size };
+    const context = await browser.newContext({ viewport, hasTouch: !!mobile, isMobile: !!mobile, userAgent: opts.userAgent });
+    if (opts.script) await context.addInitScript({ content: opts.script });
+    const p = await context.newPage(), errors = [];
+    p.on('pageerror', (e) => errors.push(e.stack || e.message));
+    const page = {
+      errors,
+      eval: (expression) => p.evaluate(expression),
+      until: (what, expression, ms) => until(what, () => page.eval(expression), ms),
+      async go(to = url) { await p.goto(to); await until('the library', () => page.eval("typeof S !== 'undefined' && S.loaded")); await sleep(300); },
+      offline: (on) => context.setOffline(on),
+      key: (key) => p.keyboard.press(key),
+      shot: (file) => p.screenshot({ path: file }),
+      tap: (selector) => p.click(selector),   // p.tap sends touches only, which this build makes no click of
+      close: () => context.close(),
+    };
+    await page.go();
+    return page;
+  }
+  return { open, stop: () => browser.close(), webkit: true };
 }

@@ -1702,37 +1702,44 @@ async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<i64>, Query(q)
             let _ = tokio::task::spawn_blocking(move || touch(&c)).await;
             return serve_file(&cached, req).await;
         }
-        // One conversion per song: a second request for the same song waits on its lock and then
-        // finds the cached file. At most two conversions run at a time.
-        static TRANSCODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        static RUNNING: Mutex<Option<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
-        let lock = RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).entry(cached.clone()).or_default().clone();
-        let held = lock.lock().await;
-        if !cached.exists() {
-            if disk_ok(&app).is_err() {
-                return if needed { StatusCode::INSUFFICIENT_STORAGE.into_response() } else { serve_file(&path, req).await };
-            }
-            let _slot = TRANSCODES.acquire().await.ok();
-            let part = download::TempFile(app.paths.cache.join(format!("{id}.{}.part.m4a", seq())));
-            let mut c = tool(&app.paths.ffmpeg);
-            c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&path)
-                .args(["-map", "0:a:0", "-af", &format!("volume={gain:.2}dB"), "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part.0);
-            match download::run_capped(c, 900, 1 << 20).await {
-                Ok(o) if o.status.success() => { let _ = tokio::fs::rename(&part.0, &cached).await; }
-                _ => {
-                    drop(held);
-                    if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&cached); }
-                    return if needed { StatusCode::INTERNAL_SERVER_ERROR.into_response() } else { serve_file(&path, req).await };
-                }
-            }
-            let dir = app.paths.cache.clone();
-            tokio::task::spawn_blocking(move || trim_cache(&dir, CACHE_MAX));
-        }
-        drop(held);
-        if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&cached); }
-        return serve_file(&cached, req).await;
+        // In a task of its own: a phone that hangs up meanwhile (locked, or on to another song) finds the copy next time.
+        let made = tokio::spawn(make_copy(app.clone(), id, path.clone(), cached.clone(), gain)).await.unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR));
+        return match made {
+            Ok(()) => serve_file(&cached, req).await,
+            Err(e) if needed => e.into_response(),
+            Err(_) => serve_file(&path, req).await,
+        };
     }
     serve_file(&path, req).await
+}
+
+/// One conversion per song: a second request for the same song waits on its lock and then finds the cached file.
+/// At most two conversions run at a time.
+async fn make_copy(app: Arc<App>, id: i64, path: PathBuf, cached: PathBuf, gain: f64) -> Result<(), StatusCode> {
+    static TRANSCODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    static RUNNING: Mutex<Option<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
+    let lock = RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).entry(cached.clone()).or_default().clone();
+    let held = lock.lock().await;
+    let made = async {
+        if cached.exists() { return Ok(()); }
+        if disk_ok(&app).is_err() { return Err(StatusCode::INSUFFICIENT_STORAGE); }
+        let _slot = TRANSCODES.acquire().await.ok();
+        let part = download::TempFile(app.paths.cache.join(format!("{id}.{}.part.m4a", seq())));
+        let mut c = tool(&app.paths.ffmpeg);
+        // The fast coder takes half the time (somebody may be waiting) and costs 0.4 dB at this bitrate.
+        c.args(["-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i"]).arg(&path)
+            .args(["-map", "0:a:0", "-af", &format!("volume={gain:.2}dB"), "-c:a", "aac", "-aac_coder", "fast", "-b:a", "256k", "-movflags", "+faststart"]).arg(&part.0);
+        match download::run_capped(c, 900, 1 << 20).await {
+            Ok(o) if o.status.success() => { let _ = tokio::fs::rename(&part.0, &cached).await; }
+            _ => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+        let dir = app.paths.cache.clone();
+        tokio::task::spawn_blocking(move || trim_cache(&dir, CACHE_MAX));
+        Ok(())
+    }.await;
+    drop(held);
+    if let Some(m) = RUNNING.lock().unwrap().as_mut() { m.remove(&cached); }
+    made
 }
 
 fn touch(f: &Path) {
@@ -2232,9 +2239,17 @@ mod tests {
             path: tone.to_string_lossy().into_owned(), cover: None, codec: "pcm_s16le".into(), bitrate: None, sample_rate: Some(44100),
             size: std::fs::metadata(&tone).unwrap().len() as i64, loudness: Some(was), source: "file".into(), source_id: None, source_url: None,
         }).await.unwrap().unwrap();
-        let (s, _, _) = call(Method::GET, format!("/stream/{loud}?level=1"), None).await;
         let copy = app.paths.cache.join(format!("{loud}.level.m4a"));
-        assert!(s == StatusCode::OK && copy.exists());
+        // a phone that hangs up while its copy is made finds it there the next time
+        let gone = tokio::time::timeout(Duration::from_millis(20), call(Method::GET, format!("/stream/{loud}?level=1"), None)).await;
+        assert!(gone.is_err() && !copy.exists(), "hung up before the copy was there");
+        for _ in 0..200 {
+            if copy.exists() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(copy.exists(), "the copy is finished without the one who asked");
+        let (s, _, _) = call(Method::GET, format!("/stream/{loud}?level=1"), None).await;
+        assert_eq!(s, StatusCode::OK);
         let now = download::loudness(&app, &copy).await.unwrap();
         assert!((now + 14.0).abs() < 0.7, "levelled to {now} LUFS");
         let _ = call(Method::DELETE, format!("/api/tracks/{loud}"), None).await;

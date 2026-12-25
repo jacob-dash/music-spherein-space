@@ -91,8 +91,9 @@ of a signed-in visitor with an Ed25519 assertion that this server checks.
 - Playlists: drag to reorder, drag songs onto a playlist in the sidebar, or turn an imported
   album or playlist into a new playlist.
 - Lock-screen and media-key controls (Media Session API).
-- Loudness levelling towards -14 LUFS (only ever turns loud tracks down). iPhones and iPads ignore the
-  page's volume, so there the slider is hidden and the server sends loud songs as a quieter AAC copy, made on first play.
+- Loudness levelling towards -14 LUFS (only ever turns loud tracks down). iPhones ignore the
+  page's volume, so there the slider is hidden and the server sends loud songs as a quieter AAC copy. The next three
+  songs' copies are made while one plays, so a locked phone goes from song to song without a silence.
 - Keyboard: <kbd>Space</kbd> play/pause, <kbd>Shift</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> seek 10 s,
   <kbd>Ctrl</kbd> or <kbd>Alt</kbd>+<kbd>Left</kbd>/<kbd>Right</kbd> previous/next, <kbd>/</kbd> search,
   <kbd>L</kbd> lyrics, <kbd>Esc</kbd> close menus and the full player.
@@ -397,7 +398,9 @@ node --test tests/web/core.test.mjs
 ```
 
 [`tests/browser/run.mjs`](tests/browser/run.mjs) plays through the real page in headless Chromium against the real
-server on the test database: a cut connection, offline songs, a takeover, a phone and a TV. It needs
+server on the test database: a cut connection, offline songs, a takeover, a phone and a TV.
+[`iphone.js`](tests/browser/iphone.js) puts an iPhone's rules (locked volume, playing only after a tap) over the browser; with
+`MUSIC_PLAYWRIGHT=<folder of an installed playwright package>` the runs use its WebKit, Safari's engine. It needs
 `MUSIC_TEST_DATABASE_URL`, `ffmpeg` and a Chromium (`MUSIC_BROWSER`, or the one Playwright installed on Windows). Words
 after it pick runs by name; `SHOTS=<folder>` keeps screenshots.
 

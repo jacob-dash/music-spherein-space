@@ -1166,11 +1166,53 @@ function preloadNext() {
   NEXT.id = t.id; NEXT.el.src = streamUrl(t); NEXT.el.load();
 }
 
+// Where songs play from copies the server makes (streamUrl), the next few are asked for while this one plays: a copy takes
+// seconds to make, and a locked iPhone that falls silent meanwhile puts the page to sleep.
+const Copies = {
+  key: '', after: 0,
+  async ahead() {
+    if (S.guest || Date.now() < this.after) return;
+    const urls = Q.ahead(3).map(T).filter((t) => t && !t.preview).map((t) => streamUrl(t)).filter((u) => u.includes('?'));
+    const key = urls.join(' ');
+    if (key === this.key) return;
+    this.key = key;
+    for (const u of urls) {
+      try {
+        const r = await fetch(u, { headers: { range: 'bytes=0-1' }, cache: 'no-store', redirect: 'manual' });
+        r.body?.cancel().catch(() => {});
+        if (!r.ok) throw new Error(r.status);
+      } catch { if (this.key === key) { this.key = ''; this.after = Date.now() + 15000; } return; }
+      if (this.key !== key) return;
+    }
+  },
+};
+// WebKit lets an <audio> element play only once a tap has started or loaded it, and "Continue here" or a mix starts
+// playing after the server answered, when the tap is over. So the first tap anywhere loads both.
+addEventListener('click', function first(e) {
+  if (!e.isTrusted) return;
+  removeEventListener('click', first, true);
+  for (const a of AUDIOS) {
+    if (!a.getAttribute('src')) { a.load(); continue; }
+    if (a !== audio || !a.paused || P.yt || Trouble.on) continue;
+    const at = P.time;
+    a.load();
+    startAt = at || null;   // load() goes back to the beginning
+  }
+}, true);
+
 // volume: perceptual curve, and loudness levelling towards -14 LUFS (only ever turns down)
-// iPhones and iPads ignore audio.volume (it always reads 1; the side buttons set the loudness): there the slider isn't
-// shown, and the server does the levelling (streamUrl).
-const volumeWorks = (() => { const a = document.createElement('audio'); a.volume = 0.5; return a.volume === 0.5; })();
-document.documentElement.classList.toggle('fixed-volume', !volumeWorks);
+// iPhones ignore audio.volume (the side buttons set the loudness): there the slider isn't shown, and the server does the
+// levelling (streamUrl). WebKit says so with a selector since iOS 15.4. Without it the volume reads back as set at first,
+// and is 1 again in the next task: volumeKnown is the wait for that, before the first song is opened.
+let volumeWorks = true;
+const fixedVolume = () => { volumeWorks = false; document.documentElement.classList.add('fixed-volume'); };
+const volumeKnown = (async () => {
+  const a = document.createElement('audio');
+  try { if (a.matches(':volume-locked')) return fixedVolume(); } catch { /* a browser without it */ }
+  a.volume = 0.5;
+  await new Promise((r) => setTimeout(r, 100));
+  if (a.volume !== 0.5) fixedVolume();
+})();
 let volume = store.get('volume', 0.8), muted = false;
 function gainFor(t) {
   if (!S.normalize || !t || t.loudness == null) return 1;
@@ -1192,6 +1234,7 @@ const onAudio = (type, fn) => AUDIOS.forEach((a) => a.addEventListener(type, (e)
 // Jumps, pauses and stalls: nothing is heard until the next tick, and the wait for data starts anew.
 for (const type of ['seeking', 'pause', 'waiting']) onAudio(type, () => Plays.now?.broke());
 for (const type of ['play', 'seeked']) onAudio(type, () => { moved.when = Date.now(); });
+onAudio('seeked', () => { if (!P.yt && Q.playing) Shared.soon(); });   // "Continue here" elsewhere starts from the new place
 onAudio('play', () => { if (!P.yt) onPlay(); });
 onAudio('pause', () => {
   if (P.yt) return;
@@ -1213,6 +1256,7 @@ function onTime() {
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); Q.save(true); }
   Shared.beat();
   if (t && !t.preview && P.time > 15) preloadNext();
+  if (t && P.time > 1) Copies.ahead();
   syncLyrics();
 }
 onAudio('timeupdate', () => {
@@ -2120,7 +2164,7 @@ function drawJobs() {
 (async function start() {
   drawControls();
   applyVolume();
-  try { await loadState(); } catch (e) { $('view').replaceChildren(el('div', { class: 'empty' }, el('p', { text: `Couldn't load your library: ${e.message}` }))); return; }
+  try { await Promise.all([loadState(), volumeKnown]); } catch (e) { $('view').replaceChildren(el('div', { class: 'empty' }, el('p', { text: `Couldn't load your library: ${e.message}` }))); return; }
   Q.restore();
   render();
   poll();

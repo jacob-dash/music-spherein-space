@@ -34,6 +34,20 @@ test('the song after this one is known without moving there', () => {
   assert.equal(q.following(), null, 'a shuffled list is shuffled again first');
 });
 
+test('the next few songs, as far as they are known', () => {
+  const q = queue([1, 2, 3, 4]);
+  q.forward();
+  assert.deepEqual(q.ahead(3), [3, 4]);
+  q.upNext = [9];
+  assert.deepEqual(q.ahead(2), [9, 3]);
+  q.repeat = 'all';
+  assert.deepEqual(q.ahead(5), [9, 3, 4, 1, 2]);
+  q.shuffle = true;
+  assert.deepEqual(q.ahead(5), [9, 3, 4], 'a shuffled list is shuffled again first');
+  q.repeat = 'one';
+  assert.deepEqual(q.ahead(2), []);
+});
+
 test('shuffle keeps the song playing and every other song once, and gives the order back', () => {
   const q = queue([1, 2, 3, 4, 5], 2);
   q.reshuffle(true);

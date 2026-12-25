@@ -14,6 +14,8 @@ machine (ports, paths, secrets, cluster) are in the owner's private notes (SPHER
 - `web/core.js` holds the player's rules without DOM, network or clock: change queue, recovery, listening or takeover
   behaviour there, with a test in `tests/web/core.test.mjs` (`node --test tests/web/core.test.mjs`). `tests/browser/run.mjs`
   runs the page in headless Chromium against a real server on the scratch database (one browser at a time).
+- Playback changes must also pass the iPhone runs, best in WebKit too (`MUSIC_PLAYWRIGHT`, README). `tests/browser/iphone.js`
+  has the iPhone's rules from WebKit's source: extend it from there, not from memory.
 - `web/tv.js` is a generated copy: change it in the auth repo's `clients/` and run `npm run clients:sync` there.
 - The `legacy` feature (SQLite importer) is only for the Windows rollback build.
 - `.githooks/pre-push` runs clippy and the unit tests (`SPHERE_CHECKS=off` skips it).

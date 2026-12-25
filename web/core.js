@@ -67,10 +67,13 @@ const Core = (() => {
     }
     back() { return this.index > 0 ? this.ctx[--this.index] : null; }
     // The song that plays after this one, if it is known now.
-    following() {
-      if (this.repeat === 'one') return null;
-      const id = this.upNext[0] ?? (this.index + 1 < this.ctx.length ? this.ctx[this.index + 1] : this.repeat === 'all' && !this.shuffle ? this.ctx[0] : null);
-      return id == null ? null : this.resolve(id);
+    following() { return this.ahead(1)[0] ?? null; }
+    // The next n songs, as far as they are known now.
+    ahead(n) {
+      if (this.repeat === 'one') return [];
+      const list = [...this.upNext.slice(0, n), ...this.ctx.slice(this.index + 1, this.index + 1 + n)];
+      if (this.repeat === 'all' && !this.shuffle) list.push(...this.ctx.slice(0, n));
+      return list.slice(0, n).map((id) => this.resolve(id));
     }
     // On to a song further down either list.
     jumpNext(i) { this.upNext.splice(0, i); return this.forward(); }
