@@ -113,6 +113,13 @@ test('when all similar songs have played, those longest ago come again', () => {
   assert.equal(queue([1, 2, 3, 4, 5, 6], 5).extend([3, 4], 10), 0, 'a few songs do not go round and round');
 });
 
+test('a small library keeps going: each song again after half of the others', () => {
+  const all = Array.from({ length: 12 }, (_, i) => i + 1);
+  const q = queue([99]);
+  for (let i = 0; i < 60; i++) { if (q.short(3)) q.extend(all, 10); assert.ok(step(q) != null, `song ${i} of the evening`); }
+  q.ctx.forEach((id, i) => assert.ok(!q.ctx.slice(Math.max(0, i - 6), i).includes(id), `${id} came back too soon`));
+});
+
 test('repeat all starts over before the similar songs, and drops them then', () => {
   const q = kept();
   q.repeat = 'all';
