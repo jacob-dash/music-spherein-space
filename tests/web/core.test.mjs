@@ -106,11 +106,11 @@ test('the same song under another id is not added', () => {
 });
 
 test('when all similar songs have played, those longest ago come again', () => {
-  const all = Array.from({ length: 10 }, (_, i) => i);
-  const q = queue(all, 9);
+  const all = Array.from({ length: 30 }, (_, i) => i);
+  const q = queue(all, 29);
   assert.equal(q.extend(all, 3), 3);
-  assert.deepEqual(q.ctx.slice(10), [0, 1, 2]);
-  assert.equal(queue([1], 0).extend([1], 3), 0, 'never the song that plays');
+  assert.deepEqual(q.ctx.slice(30), [0, 1, 2]);
+  assert.equal(queue([1, 2, 3, 4, 5, 6], 5).extend([3, 4], 10), 0, 'a few songs do not go round and round');
 });
 
 test('repeat all starts over before the similar songs, and drops them then', () => {

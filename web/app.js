@@ -984,19 +984,22 @@ const Q = new (class extends Core.Queue {
 // songs still play, so that they are there, and the next one loaded, before anything falls silent. Only a page that plays
 // adds them, to its own queue: the shared one has one holder, so two devices never both extend it.
 const More = {
-  busy: false, after: 0,
-  then: null,   // {id, auto}: the list ran out at this song before they came, and goes on when they do
+  busy: false, list: 0, after: 0, tries: 0,   // not asked for this list before `after`: each empty answer doubles the wait
+  then: null,   // {id, auto, say}: the list ran out at this song before they came, and goes on when they do
   skips: new Core.Skips({ get: () => store.get('skips', []), set: (v) => store.set('skips', v) }),
-  look() { if (Q.playing && !P.paused && Q.short(3)) this.fill(); },
-  // The list ran out. False: that is the end of it.
-  now(auto) {
+  look() {
+    if (this.list !== Q.list) { this.list = Q.list; this.after = this.tries = 0; }
+    if (Date.now() >= this.after && Q.playing && !P.paused && Q.short(3)) this.fill();
+  },
+  // The list ran out. False: that is the end of it. say: what to tell when nothing comes.
+  now(auto, say = '') {
     if (Q.playing === false && !auto || !Q.short(1)) return false;
-    this.then = { id: Q.current, auto };
-    this.fill(true);
+    this.then = { id: Q.current, auto, say };
+    this.fill();
     return true;
   },
-  async fill(must = false) {
-    if (this.busy || (!must && Date.now() < this.after)) return;
+  async fill() {
+    if (this.busy) return;
     this.busy = true;
     const list = Q.list, ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000);
     let songs = [];
@@ -1007,17 +1010,19 @@ const More = {
     clearTimeout(timer);
     this.busy = false;
     const then = this.then?.id === Q.current ? this.then : null;
-    if (list !== Q.list) { if (then) this.fill(true); return; }   // these were for another list
+    if (list !== Q.list) { if (then) this.fill(); return; }   // these were for another list
     this.then = null;
     let added = 0;
     // paused, taken by another device, or switched off meanwhile: nothing to go on with
     if (Q.short(3) && (then || (Q.playing && !P.paused))) {
       const skipped = this.skips.ids(Date.now());
       added = Q.extend(songs.map((s) => previewOf(s, { radio: true })).filter((id) => !skipped.has(songName(id))), 10, songName);
-      this.after = added ? 0 : Date.now() + 30000;
+      this.tries = added ? 0 : this.tries + 1;
+      this.after = added ? 0 : Date.now() + Math.min(30, 2 ** (this.tries - 2)) * 60000;
     }
     if (added) { drawQueue(); Q.save(); }
-    if (then && added) Q.next(true); else if (then?.auto) Q.ended();
+    if (then && added) Q.load(Q.forward(), 0, true, then.auto);
+    else if (then?.auto) { if (then.say) toast(then.say); Q.ended(); }
   },
   // The current song is left by the next button, or ended (auto). The server hears only of the owner's library songs.
   passed(auto) {
@@ -1027,6 +1032,7 @@ const More = {
     if (auto || early) this.skips.note(songName(t.id), !auto, Date.now());
   },
 };
+addEventListener('online', () => { More.after = 0; });
 // A song that stopped with an error, or stalled. What to do is core.js's to say (Recovery); this asks the server whether
 // it is there, waits, and tries again. While `on`, the song and its place are kept (startAt) and `want` says whether
 // it plays once it can: the play button changes only that.
@@ -1079,7 +1085,7 @@ const Trouble = {
     Plays.end('stopped');
     const id = act === 'skip' ? Q.forward() : null;
     if (id != null) { toast(`Couldn't play “${t.title}”; skipped`); Q.load(id, 0, true, true); return; }
-    if (act === 'skip' && More.now(true)) return;
+    if (act === 'skip' && More.now(true, `Couldn't play “${t.title}”`)) return;
     toast(act === 'skip' ? `Couldn't play “${t.title}”` : 'Several songs in a row wouldn\'t play, so it stopped here.');
     audio.pause(); Q.playing = false; Q.save();
   },

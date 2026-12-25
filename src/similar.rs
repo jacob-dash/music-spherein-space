@@ -5,8 +5,8 @@
 //     also when the library has it from another source; any other streams.
 //   * Then the library's own songs, best first: in one of those radios, by the same artist, heard in the same sitting on
 //     at least two days, or by an artist those radios are full of.
-//   * `library=1` (phones: a locked one may not stream from YouTube) sends library songs only, and when too few of them
-//     are alike, liked and often played ones after them, so that the music goes on.
+//   * `library=1` (phones: a locked one may not stream from YouTube) sends library songs only, and after
+//     them liked and often played ones, so that the music goes on when the queue has had all that are alike.
 //   * Left out: songs the mixes put off (mixes.rs), and songs skipped early the last time they played, in the last week.
 //     Songs heard in the last day come later.
 // Guests get no picks made from the owner's plays or likes: those say something about the owner.
@@ -24,8 +24,6 @@ const DAY: i64 = 86400;
 const SEEDS: usize = 3;
 /// Plenty for the page to choose from: it leaves out what its queue already has.
 const MAX_SONGS: usize = 100;
-/// With fewer library songs alike than this, favourites come after them.
-const FEW: usize = 15;
 const SKIPPED_DAYS: i64 = 7;
 /// Lengths further apart than this are different recordings (YouTube's are whole seconds, and videos have intros).
 const SAME_LENGTH: f64 = 5.0;
@@ -148,7 +146,7 @@ fn pick<'a>(tracks: &[Track], seeds: &[i64], radios: &'a [Vec<ytm::Song>], heard
         (score > 0.0).then(|| (later_if_fresh(score + taste(t, heard), t, heard, now), t))
     }).collect();
     let mut alike = in_order(&mut scored);
-    if library_only && alike.len() < FEW && heard.is_some() {
+    if library_only && heard.is_some() {
         let have: HashSet<i64> = alike.iter().copied().collect();
         let mut favourites: Vec<(f64, &Track)> = tracks.iter()
             .filter(|t| !out.contains(&t.id) && !have.contains(&t.id) && (t.liked || t.plays >= 3))

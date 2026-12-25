@@ -129,11 +129,11 @@ const Core = (() => {
       return [...new Set([...this.ctx.slice(this.own).slice(-1), ...last, ...this.upNext.slice(-1), this.current])].filter((id) => id != null).slice(0, n);
     }
     // Adds up to n of these similar songs (best first) and says how many. None that this queue has: only when all else
-    // runs out, one that is a good while back. name(id): what makes two ids the same song.
+    // runs out, one that is more than AGAIN songs back. name(id): what makes two ids the same song.
     extend(ids, n, name = (id) => id) {
-      const again = Math.min(20, ids.length >> 1);
+      const AGAIN = 20;
       const names = (list) => new Set(list.map(name));
-      const all = names([...this.ctx, ...this.upNext, this.current]), late = names([...this.ctx.slice(Math.max(0, this.index + 1 - again)), ...this.upNext, this.current]);
+      const all = names([...this.ctx, ...this.upNext, this.current]), late = names([...this.ctx.slice(Math.max(0, this.index + 1 - AGAIN)), ...this.upNext, this.current]);
       const picked = new Map();
       for (const not of [all, late]) for (const id of ids) {
         const k = name(id);
