@@ -253,6 +253,8 @@ run('one tap on "Continue here" is enough on an iPhone', async ({ open }) => {
     await playing(desk, 'Song 1', 41);
     await phone.close();
   }
+  await desk.eval('P.pause()');   // so that the queue is free for the next run
+  await sleep(1500);
 });
 
 const asked = (proxy) => proxy.log.filter((l) => /\/api\/similar/.test(l));
